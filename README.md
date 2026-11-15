@@ -1,20 +1,227 @@
-# Gemini Gateway · Dark Obsidian Developer Studio & 4-Protocol API
+# Gemini Gateway · Developer Studio & 4-Protocol Multimodal API
 
-A hostable multimodal backend and developer studio that turns your Google Gemini web session cookies into four standard API protocols — **Multipart**, **OpenAI**, **Anthropic Claude**, and **Google Gemini Native** — with strict **single-request execution + immediate chat deletion**.
+A stateless multimodal API gateway and interactive developer studio that turns your Google Gemini web session cookies into four production-ready API protocols — **Gateway Extraction (`POST /api/generate` with Base64 JSON & Multipart)**, **OpenAI Chat Completions (`/v1/chat/completions`)**, **Anthropic Claude Messages (`/v1/messages`)**, and **Google Gemini Native (`/v1beta/models/{model}:generateContent`)**.
+
+Every request executes inside an isolated single-turn context (`temporary=1`), strips web citation artifacts, auto-repairs structured JSON when requested, persists rotated session cookies automatically, and deletes the temporary Gemini conversation (`GzXR5e`) and staged image files immediately in `finally`.
 
 ---
 
-## Features
+## Core Features
 
-- **Postman-Style API Playground (Public)**:
-  - Interactive request workbench supporting HTTP Method, editable URL path, editable Headers key-value table, raw JSON / Multipart Form body editors, live `cURL` / Python / Node.js snippet generation, and a real response inspector with HTTP status, millisecond timing, payload size, and headers.
-- **Live Model Registry & Explorer (`/api/models`)**:
-  - Dynamically discovers models available on the authenticated Google account (`otAQ7b`) alongside smart tier aliases (`gemini-auto`, `gemini-pro`, `gemini-flash`, `gemini-thinking`).
-- **4-Protocol API Gateway (Node.js + Python FastAPI)**:
-  - **Multipart**: `POST /api/generate`
-  - **OpenAI Compatible**: `GET /v1/models`, `POST /v1/chat/completions` (`messages`, `image_url`, `response_format`, `stream: true|false`)
-  - **Anthropic Claude Compatible**: `GET /claude/v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` (`x-api-key`, `system`, base64/URL `image` blocks, `thinking`, SSE streaming)
-  - **Google Gemini Native Compatible**: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent` (`x-goog-api-key` or `?key=`, `systemInstruction`, `contents`, `inlineData`, `generationConfig`)
-- **Password-Protected Cookie Admin (`APP_PASSWORD`)**:
-  - Paste either a **Full Browser Cookie Header** or the **`__Secure-1PSID` + `__Secure-1PSIDTS` pair**, plus an optional Google account slot (`/u/<N>/`).
-  - Live-validated against Gemini, encrypted on server disk (`COOKIE_STORE_PATH`), and auto-updated on `RotateCookies`.
+- **Postman-Style API Playground Workbench**:
+  - Unified split-pane request builder and response inspector with crisp **JSON & SSE syntax highlighting**.
+  - **Gateway (`/api/generate`) Base64 JSON & Multipart Builder**: Defaults to `application/json` with a live synchronized Base64 JSON payload preview (`data:image/...` Data URI or raw Base64 string toggle) and one-click switching to `multipart/form-data` binary upload.
+  - **Visual Composer <-> Raw JSON Two-Way Sync**: Edit system prompts, user prompts, target models, SSE streaming, and attached Base64 images visually while watching the protocol-exact JSON payload update in real time for OpenAI, Claude, and Gemini Native endpoints.
+  - **Live Code Snippet Generator**: Ready-to-run `cURL`, `Python`, and `Node.js` snippets with readable Base64 truncation in previews and full payload copy.
+- **Dual-Format Gateway Extraction API (`POST /api/generate`)**:
+  - Accepts **`application/json`** (`images: ["<raw_base64_or_data_uri>"]`) by default as well as **`multipart/form-data`** binary file uploads (`files`) on the exact same endpoint.
+  - Automatic magic-byte MIME detection (`JPEG`, `PNG`, `WEBP`) so raw Base64 strings work without requiring a `data:image/...;base64,` prefix.
+- **Drop-In SDK Compatibility**:
+  - **OpenAI Standard**: `GET /v1/models`, `POST /v1/chat/completions` (`messages`, `image_url` with Data URI / raw Base64 / HTTP URL, `response_format`, `stream: true|false`).
+  - **Anthropic Claude Standard**: `GET /claude/v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` (`x-api-key`, `system`, base64 or URL `image` blocks, `thinking`, SSE streaming).
+  - **Google Gemini Native v1beta**: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent` (`x-goog-api-key` or `?key=`, `systemInstruction`, `contents`, `inlineData`, `generationConfig`).
+- **Live Account Model Discovery (`/api/models`)**:
+  - Dynamically inspects the authenticated Google account (`otAQ7b` RPC / `WIZ_global_data`) to list live available models alongside resilient tier aliases (`gemini-auto`, `gemini-pro`, `gemini-flash`, `gemini-thinking`).
+- **Encrypted Cookie Vault & Auto-Rotation (`/admin`)**:
+  - Protected by `APP_PASSWORD`. Paste a **Full Browser Cookie Header** or **`__Secure-1PSID` + `__Secure-1PSIDTS`**, optionally bind a Google account slot (`/u/0/`, `/u/1/`), validate live against Gemini, and store encrypted on disk with background `RotateCookies` persistence.
+
+---
+
+## Protocol Quickstart Examples
+
+### 1. Gateway Extraction API — Base64 JSON (Default)
+
+Send `Content-Type: application/json` to `POST /api/generate` with either **raw Base64 strings** or **`data:image/...;base64,...` Data URIs** in `images`:
+
+```python
+import base64
+import requests
+
+with open("document.jpg", "rb") as f:
+    image_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+resp = requests.post(
+    "http://localhost:3000/api/generate",
+    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
+    json={
+        "prompt": "Extract all visible fields into structured JSON",
+        "model": "gemini-auto",   # gemini-auto | gemini-pro | gemini-flash | gemini-thinking
+        "thinking": False,
+        "json_mode": True,
+        "images": [image_b64],    # accepts raw Base64 or "data:image/jpeg;base64,..."
+    },
+    timeout=90,
+)
+resp.raise_for_status()
+print(resp.json()["text"])
+```
+
+#### Multipart Binary Alternative (`multipart/form-data`)
+
+`POST /api/generate` also accepts binary file streams via `multipart/form-data`:
+
+```bash
+curl -X POST "http://localhost:3000/api/generate" \
+  -H "Authorization: Bearer YOUR_APP_PASSWORD" \
+  -F "model=gemini-auto" \
+  -F "json_mode=true" \
+  -F "prompt=Extract all fields into JSON" \
+  -F "files=@document.jpg"
+```
+
+---
+
+### 2. OpenAI Chat Completions (`POST /v1/chat/completions`)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://localhost:3000/v1",
+    api_key="YOUR_APP_PASSWORD",
+)
+
+resp = client.chat.completions.create(
+    model="gemini-auto",
+    messages=[
+        {"role": "system", "content": "Respond strictly with valid JSON."},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Extract text from this image"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
+                },
+            ],
+        },
+    ],
+    response_format={"type": "json_object"},
+)
+print(resp.choices[0].message.content)
+```
+
+---
+
+### 3. Anthropic Claude Messages (`POST /v1/messages`)
+
+```python
+import anthropic
+
+client = anthropic.Anthropic(
+    base_url="http://localhost:3000",
+    api_key="YOUR_APP_PASSWORD",
+)
+
+msg = client.messages.create(
+    model="gemini-auto",
+    max_tokens=1024,
+    system="Respond concisely.",
+    messages=[
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": image_b64,
+                    },
+                },
+                {"type": "text", "text": "Summarize the document fields."},
+            ],
+        }
+    ],
+)
+print(msg.content[0].text)
+```
+
+---
+
+### 4. Google Gemini Native (`POST /v1beta/models/{model}:generateContent`)
+
+```bash
+curl -X POST "http://localhost:3000/v1beta/models/gemini-auto:generateContent" \
+  -H "x-goog-api-key: YOUR_APP_PASSWORD" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "systemInstruction": {"parts": [{"text": "Return valid JSON only."}]},
+    "contents": [{
+      "role": "user",
+      "parts": [
+        {"text": "Return a JSON greeting."},
+        {"inlineData": {"mimeType": "image/jpeg", "data": "<BASE64_IMAGE>"}}
+      ]
+    }],
+    "generationConfig": {"responseMimeType": "application/json"}
+  }'
+```
+
+---
+
+## Authentication Headers
+
+When `APP_PASSWORD` is configured, you can authenticate against any endpoint using your preferred SDK convention:
+
+| Header / Query Parameter | Example | Typical Client |
+| :--- | :--- | :--- |
+| `Authorization` | `Authorization: Bearer <APP_PASSWORD>` | OpenAI SDK, `/api/generate`, cURL |
+| `X-API-Key` / `x-api-key` | `x-api-key: <APP_PASSWORD>` | Anthropic Claude SDK, custom clients |
+| `x-goog-api-key` | `x-goog-api-key: <APP_PASSWORD>` | Google GenAI SDK / REST |
+| `?key=` | `?key=<APP_PASSWORD>` | Google Gemini REST query auth |
+
+---
+
+## Model Aliases
+
+| Model ID | Tier | Description |
+| :--- | :--- | :--- |
+| `gemini-auto` | Default | Account-aware automatic routing with fallback across available Gemini tiers |
+| `gemini-flash` | Fast | Low-latency multimodal OCR and high-throughput structured extraction |
+| `gemini-pro` | Pro | Deep reasoning, complex schema extraction, and dense coding tasks |
+| `gemini-thinking` | Reasoning | Extended multi-step reasoning (`thinking: true`) |
+
+Query `GET /api/models` or `GET /v1/models` at any time to inspect live models discovered on the active Google session.
+
+---
+
+## Environment Variables
+
+Copy `.env.example` to `.env` for local runs or configure these variables in your hosting platform (Vercel, Cloud Run, Render, Docker):
+
+| Variable | Required | Description |
+| :--- | :--- | :--- |
+| `APP_PASSWORD` | Recommended | Password protecting `/admin` and accepted as the API key across all generation endpoints |
+| `GEMINI_COOKIE_HEADER` | Optional* | Full cookie header copied from a logged-in `https://gemini.google.com` request |
+| `GEMINI_COOKIE_1PSID` | Optional* | `__Secure-1PSID` cookie value (can also be configured live via the `/admin` UI) |
+| `GEMINI_COOKIE_1PSIDTS` | Optional* | `__Secure-1PSIDTS` cookie value |
+| `GEMINI_ACCOUNT_INDEX` | Optional | Google account slot index (`0`, `1`, `2`, ...) for multi-account browser sessions |
+| `COOKIE_ENCRYPTION_SECRET` | Optional | Secret passphrase used to encrypt stored session cookies on disk (falls back to `APP_PASSWORD`) |
+| `COOKIE_STORE_PATH` | Optional | Custom path for the encrypted cookie vault JSON file |
+
+*\*Cookies can be supplied either via environment variables or interactively through the `/admin` Cookie Config UI.*
+
+---
+
+## Running & Deploying
+
+### Local Development (Node.js + Vite React Studio)
+
+```bash
+npm install
+npm run dev
+```
+
+Opens the studio and unified API gateway at `http://localhost:3000`.
+
+### Production Build
+
+```bash
+npm run build
+npm start
+```
+
+### Vercel Deployment (React Studio + Python FastAPI Runtime)
+
+`vercel.json` is pre-configured to compile the Vite React Studio (`dist/`) via `@vercel/static-build` and route all `/api/*`, `/v1/*`, `/claude/*`, `/v1beta/*`, and `/admin/*` requests to `api/index.py` while serving the SPA at `/` and `/admin`.
