@@ -500,17 +500,59 @@ function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(trimmed.length / 4));
 }
 
+function detectMimeFromBuffer(buf: Buffer, fallback = 'image/jpeg'): string {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  const norm = (fallback || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const mapped = norm === 'image/jpg' ? 'image/jpeg' : norm;
+  return ALLOWED_MIME_TYPES.has(mapped) ? mapped : 'image/jpeg';
+}
+
+function decodeBase64ToBuffer(rawB64: string, index: number): Buffer {
+  const cleaned = (rawB64 || '').replace(/\s+/g, '');
+  if (!cleaned) {
+    throw new GeminiWebError(`Empty base64 image payload at index ${index}.`, 400, 'INVALID_IMAGE');
+  }
+  const buffer = Buffer.from(cleaned, 'base64');
+  if (buffer.byteLength === 0) {
+    throw new GeminiWebError(`Invalid base64 image payload at index ${index}.`, 400, 'INVALID_IMAGE');
+  }
+  if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
+    throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+  }
+  return buffer;
+}
+
 async function resolveImageUrlToInput(
   urlStr: string,
   index: number,
   tempDir: string,
 ): Promise<UploadedImageInput> {
-  if (urlStr.startsWith('data:')) {
-    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(urlStr);
+  const trimmed = (urlStr || '').trim();
+  if (trimmed.startsWith('data:')) {
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(trimmed);
     if (!match) {
       throw new GeminiWebError(`Invalid data URL image at index ${index}.`, 400, 'INVALID_IMAGE');
     }
-    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    const buffer = decodeBase64ToBuffer(match[2], index);
+    const mime = detectMimeFromBuffer(buffer, match[1]);
     if (!ALLOWED_MIME_TYPES.has(mime)) {
       throw new GeminiWebError(
         `Unsupported image MIME type (${mime}). Allowed: JPEG, PNG, WEBP.`,
@@ -518,17 +560,13 @@ async function resolveImageUrlToInput(
         'UNSUPPORTED_IMAGE',
       );
     }
-    const buffer = Buffer.from(match[2], 'base64');
-    if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
-      throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
-    }
     const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
     await fs.writeFile(path.join(tempDir, filename), buffer);
     return { filename, mimeType: mime, buffer };
   }
 
-  if (/^https?:\/\//i.test(urlStr)) {
-    const resp = await fetch(urlStr, { signal: AbortSignal.timeout(20_000) });
+  if (/^https?:\/\//i.test(trimmed)) {
+    const resp = await fetch(trimmed, { signal: AbortSignal.timeout(20_000) });
     if (!resp.ok) {
       throw new GeminiWebError(`Failed to fetch image URL (${resp.status}).`, 400, 'IMAGE_FETCH_FAILED');
     }
@@ -550,7 +588,12 @@ async function resolveImageUrlToInput(
     return { filename, mimeType: mime, buffer };
   }
 
-  throw new GeminiWebError('image_url must be a data: URL or http(s) URL.', 400, 'INVALID_IMAGE_URL');
+  // Also support raw base64 string directly
+  const buffer = decodeBase64ToBuffer(trimmed, index);
+  const mime = detectMimeFromBuffer(buffer, 'image/jpeg');
+  const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
+  await fs.writeFile(path.join(tempDir, filename), buffer);
+  return { filename, mimeType: mime, buffer };
 }
 
 async function stageBase64ImageToInput(
@@ -559,8 +602,10 @@ async function stageBase64ImageToInput(
   index: number,
   tempDir: string,
 ): Promise<UploadedImageInput> {
-  const normalized = (rawMimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
-  const mime = normalized === 'image/jpg' ? 'image/jpeg' : normalized;
+  const trimmed = (base64Data || '').trim();
+  const dataMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(trimmed);
+  const buffer = decodeBase64ToBuffer(dataMatch ? dataMatch[2] : trimmed, index);
+  const mime = detectMimeFromBuffer(buffer, dataMatch ? dataMatch[1] : rawMimeType || 'image/jpeg');
   if (!ALLOWED_MIME_TYPES.has(mime)) {
     throw new GeminiWebError(
       `Unsupported image MIME type (${mime}). Allowed: JPEG, PNG, WEBP.`,
@@ -568,16 +613,40 @@ async function stageBase64ImageToInput(
       'UNSUPPORTED_IMAGE',
     );
   }
-  const buffer = Buffer.from(base64Data, 'base64');
-  if (buffer.byteLength === 0) {
-    throw new GeminiWebError(`Empty base64 image payload at index ${index}.`, 400, 'INVALID_IMAGE');
-  }
-  if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
-    throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
-  }
   const filename = `inline_img_${index}${MIME_TO_EXT[mime]}`;
   await fs.writeFile(path.join(tempDir, filename), buffer);
   return { filename, mimeType: mime, buffer };
+}
+
+async function stageFlexibleImageItem(
+  item: unknown,
+  index: number,
+  tempDir: string,
+): Promise<UploadedImageInput> {
+  if (typeof item === 'string') {
+    return resolveImageUrlToInput(item, index, tempDir);
+  }
+  if (item && typeof item === 'object') {
+    const rec = item as Record<string, unknown>;
+    const rawMime = String(rec.mime_type || rec.mimeType || rec.media_type || 'image/jpeg');
+    let dataVal = rec.data ?? rec.base64 ?? rec.url ?? rec.image_url;
+    if (dataVal && typeof dataVal === 'object') {
+      const nested = dataVal as Record<string, unknown>;
+      dataVal = nested.url ?? nested.data;
+    }
+    if (typeof dataVal === 'string' && dataVal.trim()) {
+      const s = dataVal.trim();
+      if (s.startsWith('data:') || /^https?:\/\//i.test(s)) {
+        return resolveImageUrlToInput(s, index, tempDir);
+      }
+      return stageBase64ImageToInput(s, rawMime, index, tempDir);
+    }
+  }
+  throw new GeminiWebError(
+    `Invalid image entry at index ${index}. Expected base64 string, data: URI, or {data, mime_type}.`,
+    400,
+    'INVALID_IMAGE',
+  );
 }
 
 const upload = multer({
@@ -632,7 +701,7 @@ async function createServer() {
   app.use('/v1beta', corsMiddleware);
   app.use('/claude', corsMiddleware);
   app.use('/gemini', corsMiddleware);
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -836,13 +905,22 @@ async function createServer() {
     }
   });
 
+  const multipartGenerateMiddleware = (req: Request, res: Response, next: NextFunction) => {
+    const ctype = String(req.headers['content-type'] || '').toLowerCase();
+    if (ctype.includes('multipart/form-data')) {
+      upload.fields([
+        { name: 'files', maxCount: 20 },
+        { name: 'images', maxCount: 20 },
+      ])(req, res, next);
+      return;
+    }
+    next();
+  };
+
   app.post(
     '/api/generate',
     requireApiOrAdminAuth,
-    upload.fields([
-      { name: 'files', maxCount: 10 },
-      { name: 'images', maxCount: 10 },
-    ]),
+    multipartGenerateMiddleware,
     async (req, res) => {
       const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
       if (!rawPrompt) {
@@ -852,22 +930,20 @@ async function createServer() {
 
       const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
       const uploadedFiles = [...(filesMap.files || []), ...(filesMap.images || [])];
-      const totalBytes = uploadedFiles.reduce((sum, f) => sum + f.size, 0);
-      if (totalBytes > MAX_TOTAL_BYTES) {
-        res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
-        return;
-      }
 
       const requestedModel =
         typeof req.body?.model === 'string' && req.body.model.trim()
           ? req.body.model.trim()
           : 'gemini-auto';
       const extendedThinking =
+        req.body?.thinking === true ||
         String(req.body?.thinking || '').toLowerCase() === 'true' ||
         String(req.body?.thinking || '') === '1';
       const jsonMode =
+        req.body?.json_mode === true ||
         String(req.body?.json_mode || '').toLowerCase() === 'true' ||
         String(req.body?.json_mode || '') === '1';
+      const jsonSchema = req.body?.json_schema;
 
       const activeCookies = await getActiveCookies();
       const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -884,14 +960,21 @@ async function createServer() {
       try {
         await fs.mkdir(tempDir, { recursive: true });
         const stagedImages: UploadedImageInput[] = [];
+        let totalBytes = 0;
 
         for (let i = 0; i < uploadedFiles.length; i += 1) {
           const file = uploadedFiles[i];
-          const mime = (file.mimetype || '').toLowerCase();
+          const rawMime = (file.mimetype || '').toLowerCase();
+          const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
           if (!ALLOWED_MIME_TYPES.has(mime)) {
             res.status(400).json({
               detail: `Unsupported image type (${mime || 'unknown'}). Allowed: JPEG, PNG, WEBP.`,
             });
+            return;
+          }
+          totalBytes += file.size;
+          if (totalBytes > MAX_TOTAL_BYTES) {
+            res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
             return;
           }
           const ext = MIME_TO_EXT[mime];
@@ -906,6 +989,37 @@ async function createServer() {
           });
         }
 
+        // Also stage Base64 images passed via JSON body or form fields (images, files, images_base64, files_base64)
+        const rawInlineCandidates = [
+          req.body?.images,
+          req.body?.files,
+          req.body?.images_base64,
+          req.body?.files_base64,
+        ];
+        const inlineItems: unknown[] = [];
+        for (const candidate of rawInlineCandidates) {
+          if (Array.isArray(candidate)) {
+            inlineItems.push(...candidate);
+          } else if (
+            (typeof candidate === 'string' && candidate.trim()) ||
+            (candidate && typeof candidate === 'object')
+          ) {
+            inlineItems.push(candidate);
+          }
+        }
+
+        for (let i = 0; i < inlineItems.length; i += 1) {
+          const item = inlineItems[i];
+          if (typeof item === 'string' && !item.trim()) continue;
+          const staged = await stageFlexibleImageItem(item, stagedImages.length + 1, tempDir);
+          totalBytes += staged.buffer.byteLength;
+          if (totalBytes > MAX_TOTAL_BYTES) {
+            res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
+            return;
+          }
+          stagedImages.push(staged);
+        }
+
         if (activeCookies) {
           const webResult = await generateWithGeminiCookies({
             credentials: toCookieInput(activeCookies),
@@ -914,6 +1028,7 @@ async function createServer() {
             requestedModel,
             extendedThinking,
             jsonMode,
+            jsonSchema,
             maxRetries: 3,
           });
           await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);

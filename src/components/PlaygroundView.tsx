@@ -281,7 +281,7 @@ function maskBase64InJsonPreview(rawJson: string): string {
         `${prefix}${b64.slice(0, 28)}... [${Math.round((b64.length * 0.75) / 1024)} KB base64]`,
     )
     .replace(
-      /("(?:data)"\s*:\s*")([A-Za-z0-9+/=]{80,})(")/g,
+      /(")([A-Za-z0-9+/=]{80,})(")/g,
       (_m, open: string, b64: string, close: string) =>
         `${open}${b64.slice(0, 28)}... [${Math.round((b64.length * 0.75) / 1024)} KB base64]${close}`,
     );
@@ -307,6 +307,7 @@ function buildPresetConfig(
       path: '/api/generate',
       bodyMode: 'multipart',
       headers: [
+        { id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true },
         {
           id: crypto.randomUUID(),
           key: 'Authorization',
@@ -441,7 +442,7 @@ function extractSseCombinedText(rawText: string): string | undefined {
 }
 
 const PRESET_LABELS: Array<{ id: PresetKey; label: string }> = [
-  { id: 'multipart', label: 'Multipart (Binary)' },
+  { id: 'multipart', label: 'Gateway (/api/generate)' },
   { id: 'openai', label: 'OpenAI JSON' },
   { id: 'claude', label: 'Claude JSON' },
   { id: 'gemini', label: 'Gemini Native' },
@@ -483,7 +484,9 @@ export function PlaygroundView({
     buildPresetConfig('multipart', 'gemini-auto', '').headers,
   );
 
-  // Multipart fields
+  // Gateway (/api/generate) fields — defaults to Base64 JSON (application/json), with optional Multipart toggle
+  const [generateWireMode, setGenerateWireMode] = useState<'base64-json' | 'multipart-form'>('base64-json');
+  const [base64Format, setBase64Format] = useState<'data-uri' | 'raw'>('data-uri');
   const [selectedModel, setSelectedModel] = useState('gemini-auto');
   const [thinking, setThinking] = useState(false);
   const [jsonMode, setJsonMode] = useState(false);
@@ -773,6 +776,21 @@ export function PlaygroundView({
 
   const totalBytes = images.reduce((sum, img) => sum + img.compressedBytes, 0);
 
+  const generateJsonPayload = useMemo(() => {
+    const payload: Record<string, unknown> = {
+      prompt: prompt.trim(),
+      model: selectedModel,
+      thinking,
+      json_mode: jsonMode,
+    };
+    if (images.length > 0) {
+      payload.images = images.map((img) =>
+        base64Format === 'data-uri' ? `data:image/jpeg;base64,${img.base64}` : img.base64,
+      );
+    }
+    return JSON.stringify(payload, null, 2);
+  }, [prompt, selectedModel, thinking, jsonMode, images, base64Format]);
+
   async function handleSendRequest() {
     if (running) return;
     setClientError('');
@@ -801,7 +819,7 @@ export function PlaygroundView({
     for (const row of headers) {
       if (!row.enabled || !row.key.trim()) continue;
       const lower = row.key.trim().toLowerCase();
-      if (bodyMode === 'multipart' && lower === 'content-type') continue;
+      if (bodyMode === 'multipart' && generateWireMode === 'multipart-form' && lower === 'content-type') continue;
       requestHeaders[row.key.trim()] = row.value;
     }
 
@@ -823,15 +841,20 @@ export function PlaygroundView({
     let fetchBody: FormData | string | undefined;
     if (method !== 'GET') {
       if (bodyMode === 'multipart') {
-        const form = new FormData();
-        form.append('prompt', prompt.trim());
-        form.append('model', selectedModel);
-        form.append('thinking', thinking ? 'true' : 'false');
-        form.append('json_mode', jsonMode ? 'true' : 'false');
-        images.forEach((img, idx) => {
-          form.append('files', img.blob, `image_${idx + 1}.jpg`);
-        });
-        fetchBody = form;
+        if (generateWireMode === 'base64-json') {
+          requestHeaders['Content-Type'] = 'application/json';
+          fetchBody = generateJsonPayload;
+        } else {
+          const form = new FormData();
+          form.append('prompt', prompt.trim());
+          form.append('model', selectedModel);
+          form.append('thinking', thinking ? 'true' : 'false');
+          form.append('json_mode', jsonMode ? 'true' : 'false');
+          images.forEach((img, idx) => {
+            form.append('files', img.blob, `image_${idx + 1}.jpg`);
+          });
+          fetchBody = form;
+        }
       } else if (bodyMode === 'json') {
         fetchBody = rawBody;
       }
@@ -954,12 +977,23 @@ export function PlaygroundView({
 
     if (snippetLang === 'curl') {
       const headerLines = activeHeaders
-        .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+        .filter(
+          (h) =>
+            !(bodyMode === 'multipart' && generateWireMode === 'multipart-form' && h.key.toLowerCase() === 'content-type'),
+        )
         .map((h) => `  -H "${h.key}: ${h.value}"`);
       if (method === 'GET' || bodyMode === 'none') {
         return [`curl -X ${method} "${targetUrl}"`, ...headerLines].join(' \\\n');
       }
       if (bodyMode === 'multipart') {
+        if (generateWireMode === 'base64-json') {
+          const maskedPayload = maskBase64InJsonPreview(generateJsonPayload);
+          return [
+            `curl -X POST "${targetUrl}"`,
+            ...headerLines,
+            `  -d '${maskedPayload.replace(/'/g, "'\\''")}'`,
+          ].join(' \\\n');
+        }
         const lines = [
           `curl -X POST "${targetUrl}"`,
           ...headerLines,
@@ -974,38 +1008,79 @@ export function PlaygroundView({
       return [
         `curl -X ${method} "${targetUrl}"`,
         ...headerLines,
-        `  -d '${rawBody.replace(/'/g, "'\\''")}'`,
+        `  -d '${maskBase64InJsonPreview(rawBody).replace(/'/g, "'\\''")}'`,
       ].join(' \\\n');
     }
 
     if (snippetLang === 'python') {
       const hdrObj = Object.fromEntries(
         activeHeaders
-          .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+          .filter(
+            (h) =>
+              !(bodyMode === 'multipart' && generateWireMode === 'multipart-form' && h.key.toLowerCase() === 'content-type'),
+          )
           .map((h) => [h.key, h.value]),
       );
       if (method === 'GET' || bodyMode === 'none') {
         return `import requests\n\nresp = requests.get(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    timeout=30,\n)\nprint(resp.status_code, resp.json())`;
       }
       if (bodyMode === 'multipart') {
+        if (generateWireMode === 'base64-json') {
+          const b64Expr =
+            base64Format === 'data-uri'
+              ? `f"data:image/jpeg;base64,{base64.b64encode(open('image.jpg', 'rb').read()).decode('utf-8')}"`
+              : `base64.b64encode(open("image.jpg", "rb").read()).decode("utf-8")`;
+          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking": ${thinking ? 'True' : 'False'},\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+        }
         return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking": "${thinking}",\n        "json_mode": "${jsonMode}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
       }
-      return `import requests\n\npayload = ${rawBody || '{}'}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
+      return `import requests\n\npayload = ${maskBase64InJsonPreview(rawBody || '{}')}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
     }
 
     const hdrObj = Object.fromEntries(
       activeHeaders
-        .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+        .filter(
+          (h) =>
+            !(bodyMode === 'multipart' && generateWireMode === 'multipart-form' && h.key.toLowerCase() === 'content-type'),
+        )
         .map((h) => [h.key, h.value]),
     );
     if (method === 'GET' || bodyMode === 'none') {
       return `const res = await fetch("${targetUrl}", {\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n});\nconsole.log(res.status, await res.json());`;
     }
     if (bodyMode === 'multipart') {
+      if (generateWireMode === 'base64-json') {
+        return `import fs from "node:fs";\n\nconst base64Image = ${
+          base64Format === 'data-uri'
+            ? '`data:image/jpeg;base64,${fs.readFileSync("image.jpg").toString("base64")}`'
+            : 'fs.readFileSync("image.jpg").toString("base64")'
+        };\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(
+          hdrObj,
+          null,
+          2,
+        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking: ${thinking},\n    json_mode: ${jsonMode},\n    prompt: ${JSON.stringify(
+          prompt,
+        )},\n    images: [base64Image],\n  }),\n});\nconsole.log(await res.json());`;
+      }
       return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking", "${thinking}");\nform.append("json_mode", "${jsonMode}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
     }
-    return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${rawBody || '{}'}),\n});\nconsole.log(res.status, await res.text());`;
-  }, [snippetLang, method, path, headers, bodyMode, rawBody, selectedModel, thinking, jsonMode, prompt, images.length]);
+    return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${maskBase64InJsonPreview(rawBody || '{}')}),\n});\nconsole.log(res.status, await res.text());`;
+  }, [
+    snippetLang,
+    method,
+    path,
+    headers,
+    bodyMode,
+    rawBody,
+    selectedModel,
+    thinking,
+    jsonMode,
+    prompt,
+    images.length,
+    generateWireMode,
+    base64Format,
+    generateJsonPayload,
+  ]);
 
   async function copyText(key: string, text: string) {
     await navigator.clipboard.writeText(text);
@@ -1140,7 +1215,9 @@ export function PlaygroundView({
 
             {bodyMode !== 'none' && reqTab === 'body' && (
               <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {bodyMode === 'multipart' ? 'multipart/form-data' : 'application/json'}
+                {bodyMode === 'multipart' && generateWireMode === 'multipart-form'
+                  ? 'multipart/form-data'
+                  : 'application/json'}
               </span>
             )}
           </div>
@@ -1155,25 +1232,81 @@ export function PlaygroundView({
 
             {reqTab === 'body' && bodyMode === 'multipart' && (
               <div className="space-y-4">
-                <div className="space-y-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-                  <label
-                    htmlFor="playground-model-mp"
-                    className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
-                  >
-                    Model Version
-                  </label>
-                  <select
-                    id="playground-model-mp"
-                    value={selectedModel}
-                    onChange={(e) => handleModelChange(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700/90 dark:bg-[#070B12] dark:text-slate-100"
-                  >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id} — {m.displayName}
-                      </option>
-                    ))}
-                  </select>
+                <div className="space-y-2.5 border-b border-slate-100 pb-3 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-[#070B12]">
+                      <button
+                        type="button"
+                        onClick={() => setGenerateWireMode('base64-json')}
+                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          generateWireMode === 'base64-json'
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1A2334] dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        }`}
+                      >
+                        Base64 JSON (Default)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setGenerateWireMode('multipart-form')}
+                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          generateWireMode === 'multipart-form'
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1A2334] dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        }`}
+                      >
+                        Multipart Binary
+                      </button>
+                    </div>
+
+                    {generateWireMode === 'base64-json' && (
+                      <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-[#070B12]">
+                        <button
+                          type="button"
+                          onClick={() => setBase64Format('data-uri')}
+                          className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                            base64Format === 'data-uri'
+                              ? 'bg-white text-emerald-700 shadow-xs dark:bg-[#1A2334] dark:text-emerald-300'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                          }`}
+                        >
+                          data:image/...
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBase64Format('raw')}
+                          className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                            base64Format === 'raw'
+                              ? 'bg-white text-emerald-700 shadow-xs dark:bg-[#1A2334] dark:text-emerald-300'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                          }`}
+                        >
+                          Raw Base64
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="playground-model-mp"
+                      className="mb-1.5 block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      Model Version
+                    </label>
+                    <select
+                      id="playground-model-mp"
+                      value={selectedModel}
+                      onChange={(e) => handleModelChange(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700/90 dark:bg-[#070B12] dark:text-slate-100"
+                    >
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id} — {m.displayName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
                   <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
                     <label className="inline-flex cursor-pointer items-center gap-1.5">
@@ -1216,7 +1349,7 @@ export function PlaygroundView({
                   </div>
                   <textarea
                     id="playground-prompt"
-                    rows={6}
+                    rows={5}
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                     placeholder="Enter instructions for Gemini..."
@@ -1227,10 +1360,12 @@ export function PlaygroundView({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
-                      Image Files (Optional)
+                      {generateWireMode === 'base64-json'
+                        ? 'Base64 Images (images[] JSON array)'
+                        : 'Binary Image Files (multipart files[])'}
                     </span>
                     <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      {images.length} {images.length === 1 ? 'file' : 'files'} ·{' '}
+                      {images.length} {images.length === 1 ? 'image' : 'images'} ·{' '}
                       {Math.round(totalBytes / 1024)} KB / 4,500 KB
                     </span>
                   </div>
@@ -1251,7 +1386,7 @@ export function PlaygroundView({
                     }}
                     onDragLeave={() => setIsDragging(false)}
                     onDrop={handleDrop}
-                    className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-4 text-center text-xs font-medium transition-colors ${
+                    className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-3.5 text-center text-xs font-medium transition-colors ${
                       isDragging
                         ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
                         : 'border-slate-300 bg-slate-50 text-slate-600 hover:border-slate-400 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-400 dark:hover:border-slate-600'
@@ -1269,7 +1404,7 @@ export function PlaygroundView({
                       }}
                     />
                     <Upload className="h-4 w-4 shrink-0" />
-                    <span>Drop images, browse, or press Ctrl+V to paste</span>
+                    <span>Drop images, browse, or press Ctrl+V to encode as Base64</span>
                   </div>
 
                   {images.length > 0 && (
@@ -1304,6 +1439,35 @@ export function PlaygroundView({
                     </div>
                   )}
                 </div>
+
+                {generateWireMode === 'base64-json' && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-mono font-semibold text-slate-600 dark:text-slate-400">
+                        Synchronized JSON Payload Preview (images: Base64[])
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyText('gen-json', generateJsonPayload)}
+                        className="inline-flex items-center gap-1 font-mono font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                      >
+                        {copiedKey === 'gen-json' ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        <span>{copiedKey === 'gen-json' ? 'Copied Full JSON' : 'Copy Full JSON'}</span>
+                      </button>
+                    </div>
+                    <SyntaxCodeBlock
+                      code={maskBase64InJsonPreview(generateJsonPayload)}
+                      mode="json"
+                      wrap={true}
+                      maxHeightClass="max-h-[190px]"
+                      ariaLabel="Synchronized /api/generate Base64 JSON payload preview"
+                    />
+                  </div>
+                )}
               </div>
             )}
 

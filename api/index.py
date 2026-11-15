@@ -83,29 +83,66 @@ def _estimate_tokens(text: str) -> int:
     return max(1, (len(cleaned) + 3) // 4) if cleaned else 0
 
 
+def _detect_mime_from_bytes(raw: bytes, fallback: str = "image/jpeg") -> str:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    norm = (fallback or "image/jpeg").split(";")[0].strip().lower()
+    if norm == "image/jpg":
+        norm = "image/jpeg"
+    return norm if norm in ALLOWED_MIME_TYPES else "image/jpeg"
+
+
+def _decode_base64_bytes(b64_str: str, index: int) -> bytes:
+    cleaned = re.sub(r"\s+", "", b64_str or "")
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Empty base64 image payload at index {index}.",
+        )
+    pad = len(cleaned) % 4
+    if pad:
+        cleaned += "=" * (4 - pad)
+    try:
+        raw = base64.b64decode(cleaned)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid base64 image string at index {index}.",
+        ) from exc
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Empty base64 image payload at index {index}.",
+        )
+    if len(raw) > MAX_SINGLE_FILE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Image #{index} exceeds 4 MB limit.",
+        )
+    return raw
+
+
 def _stage_image_url(url_str: str, index: int, temp_dir: Path) -> Path:
-    m = DATA_URL_RE.match(url_str)
+    trimmed = (url_str or "").strip()
+    m = DATA_URL_RE.match(trimmed)
     if m:
-        mime = m.group(1).lower()
-        if mime == "image/jpg":
-            mime = "image/jpeg"
+        raw = _decode_base64_bytes(m.group(2), index)
+        mime = _detect_mime_from_bytes(raw, m.group(1))
         if mime not in ALLOWED_MIME_TYPES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Unsupported image type ({mime}). Allowed: JPEG, PNG, WEBP.",
             )
-        raw = base64.b64decode(m.group(2))
-        if len(raw) > MAX_SINGLE_FILE_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"Image #{index} exceeds 4 MB limit.",
-            )
         target = temp_dir / f"openai_img_{index}{MIME_TO_EXT[mime]}"
         target.write_bytes(raw)
         return target
 
-    if url_str.startswith(("http://", "https://")):
-        req = urllib.request.Request(url_str, headers={"User-Agent": "gemini-gateway/2.0"})
+    if trimmed.startswith(("http://", "https://")):
+        req = urllib.request.Request(trimmed, headers={"User-Agent": "gemini-gateway/2.0"})
         with urllib.request.urlopen(req, timeout=20) as resp:
             ctype = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip().lower()
             if ctype == "image/jpg":
@@ -125,35 +162,53 @@ def _stage_image_url(url_str: str, index: int, temp_dir: Path) -> Path:
             target.write_bytes(raw)
             return target
 
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail="image_url must be a data: URL or http(s) URL.",
-    )
+    # Also accept raw base64 string directly
+    raw = _decode_base64_bytes(trimmed, index)
+    mime = _detect_mime_from_bytes(raw, "image/jpeg")
+    target = temp_dir / f"openai_img_{index}{MIME_TO_EXT[mime]}"
+    target.write_bytes(raw)
+    return target
 
 
 def _stage_base64_image(b64_data: str, raw_mime: str, index: int, temp_dir: Path) -> Path:
-    mime = (raw_mime or "image/jpeg").split(";")[0].strip().lower()
-    if mime == "image/jpg":
-        mime = "image/jpeg"
+    trimmed = (b64_data or "").strip()
+    m = DATA_URL_RE.match(trimmed)
+    if m:
+        raw = _decode_base64_bytes(m.group(2), index)
+        mime = _detect_mime_from_bytes(raw, m.group(1))
+    else:
+        raw = _decode_base64_bytes(trimmed, index)
+        mime = _detect_mime_from_bytes(raw, raw_mime or "image/jpeg")
+
     if mime not in ALLOWED_MIME_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported image type ({mime}). Allowed: JPEG, PNG, WEBP.",
         )
-    raw = base64.b64decode(b64_data)
-    if not raw:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Empty base64 image payload at index {index}.",
-        )
-    if len(raw) > MAX_SINGLE_FILE_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"Image #{index} exceeds 4 MB limit.",
-        )
     target = temp_dir / f"inline_img_{index}{MIME_TO_EXT[mime]}"
     target.write_bytes(raw)
     return target
+
+
+def _stage_flexible_image_item(item: Any, index: int, temp_dir: Path) -> Path:
+    if isinstance(item, str):
+        return _stage_image_url(item, index, temp_dir)
+    if isinstance(item, dict):
+        raw_mime = str(
+            item.get("mime_type") or item.get("mimeType") or item.get("media_type") or "image/jpeg"
+        )
+        data_val = item.get("data") or item.get("base64") or item.get("url") or item.get("image_url")
+        if isinstance(data_val, dict):
+            data_val = data_val.get("url") or data_val.get("data")
+        if isinstance(data_val, str) and data_val.strip():
+            s = data_val.strip()
+            if s.startswith(("data:", "http://", "https://")):
+                return _stage_image_url(s, index, temp_dir)
+            return _stage_base64_image(s, raw_mime, index, temp_dir)
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail=f"Invalid image entry at index {index}. Expected base64 string, data: URI, or {{data, mime_type}}.",
+    )
 
 
 @app.get("/api/health")
@@ -321,64 +376,145 @@ async def get_python_bundle(_: None = Depends(require_admin_auth)) -> dict[str, 
     return {"files": files}
 
 
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in {"1", "true", "yes"}
+
+
 @app.post("/api/generate")
 async def generate(
-    prompt: Annotated[str, Form()],
-    files: Annotated[list[UploadFile] | None, File()] = None,
-    images: Annotated[list[UploadFile] | None, File()] = None,
-    model: Annotated[str, Form()] = "gemini-auto",
-    thinking: Annotated[str, Form()] = "false",
-    json_mode: Annotated[str, Form()] = "false",
+    request: Request,
     _: None = Depends(require_api_or_admin_auth),
 ) -> JSONResponse:
-    clean_prompt = prompt.strip()
-    if not clean_prompt:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Field 'prompt' cannot be empty.",
-        )
-
-    uploads = [u for u in [*(files or []), *(images or [])] if u.filename or u.content_type]
+    content_type_hdr = (request.headers.get("content-type") or "").lower()
     temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_{uuid.uuid4().hex}"
     temp_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: list[Path] = []
     total_bytes = 0
 
     try:
-        for idx, upload in enumerate(uploads, start=1):
-            content_type = (upload.content_type or "").lower()
-            if content_type not in ALLOWED_MIME_TYPES:
+        if "application/json" in content_type_hdr:
+            try:
+                body = await request.json()
+            except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Unsupported file type for file #{idx}: {content_type or 'unknown'}. Allowed: JPEG, PNG, WEBP.",
-                )
-            raw_bytes = await upload.read()
-            if not raw_bytes:
-                continue
-            if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
+                    detail="Invalid JSON request body.",
+                ) from exc
+            if not isinstance(body, dict):
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"Image #{idx} exceeds {MAX_SINGLE_FILE_BYTES // 1_000_000} MB limit.",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="JSON request body must be an object.",
                 )
-            total_bytes += len(raw_bytes)
-            if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="Total upload payload exceeds 4.5 MB limit.",
-                )
-            ext = MIME_TO_EXT[content_type]
-            target_path = temp_dir / f"img_{idx}{ext}"
-            target_path.write_bytes(raw_bytes)
-            saved_paths.append(target_path)
 
-        use_thinking = thinking.strip().lower() in {"1", "true", "yes"}
-        use_json = json_mode.strip().lower() in {"1", "true", "yes"}
+            clean_prompt = str(body.get("prompt") or "").strip()
+            if not clean_prompt:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Field 'prompt' cannot be empty.",
+                )
+
+            req_model = str(body.get("model") or "gemini-auto").strip() or "gemini-auto"
+            use_thinking = _as_bool(body.get("thinking"))
+            use_json = _as_bool(body.get("json_mode"))
+            json_schema = body.get("json_schema")
+
+            raw_images = (
+                body.get("images")
+                if body.get("images") is not None
+                else body.get("files")
+                if body.get("files") is not None
+                else body.get("images_base64")
+            )
+            image_items: list[Any] = []
+            if isinstance(raw_images, list):
+                image_items = raw_images
+            elif isinstance(raw_images, (str, dict)) and raw_images:
+                image_items = [raw_images]
+
+            for idx, item in enumerate(image_items, start=1):
+                if isinstance(item, str) and not item.strip():
+                    continue
+                staged_path = _stage_flexible_image_item(item, idx, temp_dir)
+                total_bytes += staged_path.stat().st_size
+                if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail="Total upload payload exceeds 4.5 MB limit.",
+                    )
+                saved_paths.append(staged_path)
+        else:
+            form = await request.form()
+            clean_prompt = str(form.get("prompt") or "").strip()
+            if not clean_prompt:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Field 'prompt' cannot be empty.",
+                )
+
+            req_model = str(form.get("model") or "gemini-auto").strip() or "gemini-auto"
+            use_thinking = _as_bool(form.get("thinking"))
+            use_json = _as_bool(form.get("json_mode"))
+            json_schema = None
+
+            raw_items = [
+                *form.getlist("files"),
+                *form.getlist("images"),
+                *form.getlist("images_base64"),
+                *form.getlist("files_base64"),
+            ]
+            img_idx = 0
+            for item in raw_items:
+                if hasattr(item, "read"):
+                    upload = item  # UploadFile
+                    if not getattr(upload, "filename", None) and not getattr(upload, "content_type", None):
+                        continue
+                    img_idx += 1
+                    ctype = (getattr(upload, "content_type", "") or "").lower()
+                    if ctype == "image/jpg":
+                        ctype = "image/jpeg"
+                    if ctype not in ALLOWED_MIME_TYPES:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Unsupported file type for file #{img_idx}: {ctype or 'unknown'}. Allowed: JPEG, PNG, WEBP.",
+                        )
+                    raw_bytes = await upload.read()
+                    if not raw_bytes:
+                        continue
+                    if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail=f"Image #{img_idx} exceeds {MAX_SINGLE_FILE_BYTES // 1_000_000} MB limit.",
+                        )
+                    total_bytes += len(raw_bytes)
+                    if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail="Total upload payload exceeds 4.5 MB limit.",
+                        )
+                    ext = MIME_TO_EXT[ctype]
+                    target_path = temp_dir / f"img_{img_idx}{ext}"
+                    target_path.write_bytes(raw_bytes)
+                    saved_paths.append(target_path)
+                elif isinstance(item, str) and item.strip():
+                    img_idx += 1
+                    staged_path = _stage_flexible_image_item(item.strip(), img_idx, temp_dir)
+                    total_bytes += staged_path.stat().st_size
+                    if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            detail="Total upload payload exceeds 4.5 MB limit.",
+                        )
+                    saved_paths.append(staged_path)
+
         text, active_model = await run_stateless_generate(
             prompt=clean_prompt,
             file_paths=saved_paths,
-            requested_model=model,
+            requested_model=req_model,
             extended_thinking=use_thinking,
             json_mode=use_json,
+            json_schema=json_schema,
         )
 
         return JSONResponse(

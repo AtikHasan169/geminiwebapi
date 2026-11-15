@@ -23,23 +23,27 @@ export function DocsView({ onOpenInPlayground }: DocsViewProps) {
   const protocols: ProtocolCardSpec[] = [
     {
       id: 'multipart',
-      title: '01. Multipart Binary Upload & OCR API (Default)',
+      title: '01. Gateway Extraction API — Base64 JSON & Multipart (Default)',
       endpoints: 'POST /api/generate',
       authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key · Session',
       description:
-        'Purpose-built for binary document and image extraction pipelines. Streams raw JPEG/PNG/WEBP files via multipart/form-data without Base64 encoding overhead (~33% smaller payload) and returns clean text or auto-repaired JSON.',
-      snippet: `import requests
+        'Accepts both application/json (with Base64 strings or data:image/... URIs in images[]) and multipart/form-data binary uploads on the same endpoint. Returns clean text or auto-repaired JSON.',
+      snippet: `import base64
+import requests
+
+with open("document.jpg", "rb") as f:
+    image_b64 = base64.b64encode(f.read()).decode("utf-8")
 
 resp = requests.post(
     "${origin}/api/generate",
     headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
-    data={
+    json={
         "prompt": "Extract fields into JSON",
         "model": "gemini-auto",   # gemini-pro | gemini-flash | gemini-thinking
-        "thinking": "false",
-        "json_mode": "true",
+        "thinking": False,
+        "json_mode": True,
+        "images": [image_b64],    # accepts raw Base64 or "data:image/jpeg;base64,..."
     },
-    files=[("files", ("document.jpg", open("document.jpg", "rb"), "image/jpeg"))],
     timeout=90,
 )
 print(resp.json()["text"])`,
@@ -116,11 +120,11 @@ print(msg.content[0].text)`,
       <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0D1320]">
         <div className="border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-            Production Protocol Selection Guide: <code className="font-mono">application/json</code> vs{' '}
+            Production Protocol Selection Guide: <code className="font-mono">application/json</code> (Base64) &amp;{' '}
             <code className="font-mono">multipart/form-data</code>
           </h2>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Choose the right wire format based on whether your client is an AI SDK or a binary document ingestion pipeline.
+            Send images as Base64 JSON strings across any endpoint, or use raw binary multipart when desired.
           </p>
         </div>
 
@@ -133,7 +137,7 @@ print(msg.content[0].text)`,
                   SDK JSON Protocols (<code className="font-mono">OpenAI · Claude · Gemini</code>)
                 </th>
                 <th className="px-5 py-2.5 font-semibold">
-                  Binary Upload Protocol (<code className="font-mono">POST /api/generate</code>)
+                  Gateway Extraction API (<code className="font-mono">POST /api/generate</code>)
                 </th>
               </tr>
             </thead>
@@ -141,7 +145,18 @@ print(msg.content[0].text)`,
               <tr>
                 <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Content-Type</td>
                 <td className="px-4 py-2.5 font-mono">application/json</td>
-                <td className="px-5 py-2.5 font-mono">multipart/form-data</td>
+                <td className="px-5 py-2.5 font-mono">application/json (Default) · multipart/form-data</td>
+              </tr>
+              <tr>
+                <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Image Input Formats</td>
+                <td className="px-4 py-2.5">
+                  Data URI (<code className="font-mono">data:image/...;base64,...</code>), raw Base64 string, or{' '}
+                  <code className="font-mono">http(s)</code> URL.
+                </td>
+                <td className="px-5 py-2.5">
+                  JSON <code className="font-mono">images: [&quot;&lt;raw_base64_or_data_uri&gt;&quot;]</code>, or binary{' '}
+                  <code className="font-mono">files</code> via <code className="font-mono">FormData</code>.
+                </td>
               </tr>
               <tr>
                 <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Primary Production Use</td>
@@ -149,25 +164,16 @@ print(msg.content[0].text)`,
                   Drop-in compatibility with official OpenAI, Anthropic, and Google GenAI SDKs, agent frameworks, and SSE chat streams.
                 </td>
                 <td className="px-5 py-2.5">
-                  High-throughput OCR, receipt/ID card extraction, and multi-image uploads directly from disk or browser <code className="font-mono">FormData</code>.
+                  Direct OCR and structured JSON extraction using simple Base64 JSON payloads or binary file streams.
                 </td>
               </tr>
               <tr>
-                <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Image Payload Overhead</td>
+                <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Response Handling</td>
                 <td className="px-4 py-2.5">
-                  Base64 inline strings (<code className="font-mono">+33%</code> byte size increase over raw binary).
+                  Standard SDK envelopes + <code className="font-mono">text/event-stream</code> SSE chunk framing.
                 </td>
                 <td className="px-5 py-2.5">
-                  Raw binary file streams (<code className="font-mono">0%</code> Base64 overhead; ideal for serverless payload limits).
-                </td>
-              </tr>
-              <tr>
-                <td className="px-5 py-2.5 font-medium text-slate-900 dark:text-slate-100">Streaming Support</td>
-                <td className="px-4 py-2.5">
-                  Full <code className="font-mono">text/event-stream</code> SSE chunk framing (<code className="font-mono">stream: true</code>).
-                </td>
-                <td className="px-5 py-2.5">
-                  Single-response JSON with automatic markdown fence stripping and JSON schema repair.
+                  Clean <code className="font-mono">{'{ text, model, images_processed }'}</code> with automatic JSON repair.
                 </td>
               </tr>
             </tbody>
