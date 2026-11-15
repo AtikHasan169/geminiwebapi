@@ -1,14 +1,94 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, Copy, KeyRound, Moon, ShieldCheck, Sun } from 'lucide-react';
+import { Check, Copy, KeyRound, LogOut, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { DeployGuideView } from './components/DeployGuideView.tsx';
+import { DocsView } from './components/DocsView.tsx';
 import { LoginGate } from './components/LoginGate.tsx';
-import { TesterView } from './components/TesterView.tsx';
+import { ModelsView } from './components/ModelsView.tsx';
+import { PlaygroundView } from './components/PlaygroundView.tsx';
 import { TopBar } from './components/TopBar.tsx';
-import type { AuthStatus, CookieStatus } from './types.ts';
+import type {
+  AuthStatus,
+  CookieStatus,
+  ModelsResponse,
+  PlaygroundLaunchSpec,
+  PresetKey,
+  PublicModelInfo,
+  StudioView,
+} from './types.ts';
 
-type SnippetTab = 'python' | 'openai' | 'curl-image' | 'curl-openai' | 'node';
+type SnippetTab = 'multipart' | 'openai' | 'claude' | 'gemini';
 type CookieInputMode = 'header' | 'pair';
+
+const FALLBACK_MODELS: PublicModelInfo[] = [
+  {
+    id: 'gemini-auto',
+    displayName: 'Gemini Auto (Account Default)',
+    category: 'auto',
+    supportsThinking: true,
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: true,
+    description: 'Routes to your Google account default model tier automatically.',
+  },
+  {
+    id: 'gemini-pro',
+    displayName: 'Gemini Pro (Best Available Pro)',
+    category: 'pro',
+    supportsThinking: true,
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: true,
+    description: 'Selects the highest available Pro/Advanced tier on your account.',
+  },
+  {
+    id: 'gemini-flash',
+    displayName: 'Gemini Flash (Fast)',
+    category: 'flash',
+    supportsThinking: true,
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: true,
+    description: 'Selects the fastest available Flash tier on your account.',
+  },
+  {
+    id: 'gemini-thinking',
+    displayName: 'Gemini Thinking (Extended Reasoning)',
+    category: 'thinking',
+    supportsThinking: true,
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: true,
+    description: 'Enables extended reasoning mode on the best compatible model.',
+  },
+];
+
+const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
+  playground: {
+    title: 'API Request Playground',
+    subtitle: 'Test Multipart, OpenAI, Anthropic Claude, and Google Gemini Native requests with live timing and headers',
+  },
+  models: {
+    title: 'Live Model Registry',
+    subtitle: 'Models discovered dynamically from your Google account plus smart tier aliases across all 4 protocols',
+  },
+  docs: {
+    title: 'Multi-Protocol API Reference',
+    subtitle: 'Drop-in base URLs, authentication headers, and SDK examples for external automation scripts',
+  },
+  admin: {
+    title: 'Cookie Admin & Session Store',
+    subtitle: 'Dual full-header or 1PSID/1PSIDTS encrypted cookie store with automatic RotateCookies recovery',
+  },
+  deploy: {
+    title: 'Python FastAPI Export Bundle',
+    subtitle: 'Standalone Docker, VPS, and Vercel-ready FastAPI backend mirroring all 4 gateway protocols',
+  },
+};
 
 export default function App() {
   const [authState, setAuthState] = useState<AuthStatus>({
@@ -16,12 +96,16 @@ export default function App() {
     authenticated: true,
   });
   const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<'test' | 'admin' | 'deploy'>('test');
-  const [isDark, setIsDark] = useState(false);
+  const [activeView, setActiveView] = useState<StudioView>('playground');
+  const [isDark, setIsDark] = useState(true);
 
-  const [clearSignal, setClearSignal] = useState(0);
-  const [modelsRefreshSignal, setModelsRefreshSignal] = useState(0);
-  const [testerHasContent, setTesterHasContent] = useState(false);
+  const [models, setModels] = useState<PublicModelInfo[]>(FALLBACK_MODELS);
+  const [liveDiscovered, setLiveDiscovered] = useState(false);
+  const [accountSlot, setAccountSlot] = useState('');
+  const [loadingModels, setLoadingModels] = useState(false);
+
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [launchSpec, setLaunchSpec] = useState<PlaygroundLaunchSpec | null>(null);
 
   const [cookieStatus, setCookieStatus] = useState<CookieStatus | null>(null);
   const [cookieMode, setCookieMode] = useState<CookieInputMode>('header');
@@ -32,33 +116,57 @@ export default function App() {
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const [snippetTab, setSnippetTab] = useState<SnippetTab>('python');
+  const [snippetTab, setSnippetTab] = useState<SnippetTab>('openai');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
-  function buildAdminHeaders(tokenOverride?: string | null): Record<string, string> {
-    const t = tokenOverride ?? adminToken;
-    return t ? { 'X-Admin-Token': t } : {};
-  }
+  const buildAdminHeaders = useCallback(
+    (tokenOverride?: string | null): Record<string, string> => {
+      const t = tokenOverride ?? adminToken;
+      return t ? { 'X-Admin-Token': t } : {};
+    },
+    [adminToken],
+  );
 
-  async function refreshCookieStatus(tokenOverride?: string | null) {
+  const fetchModels = useCallback(async (forceRefresh = false) => {
+    setLoadingModels(true);
     try {
-      const res = await fetch('/api/admin/cookies', {
-        headers: buildAdminHeaders(tokenOverride),
-      });
-      if (res.status === 401) {
-        setAdminToken(null);
-        setAuthState({ authRequired: true, authenticated: false });
-        return;
-      }
-      if (res.ok) {
-        const nextStatus = (await res.json()) as CookieStatus;
-        setCookieStatus(nextStatus);
-        if (nextStatus.authUser) setAuthUser(nextStatus.authUser);
+      const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
+      if (!res.ok) return;
+      const data = (await res.json()) as ModelsResponse;
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        setModels(data.models);
+        setLiveDiscovered(Boolean(data.liveDiscovered));
+        setAccountSlot(data.accountSlot || '');
       }
     } catch {
-      // Ignore transient network error
+      // Retain existing models list
+    } finally {
+      setLoadingModels(false);
     }
-  }
+  }, []);
+
+  const refreshCookieStatus = useCallback(
+    async (tokenOverride?: string | null) => {
+      try {
+        const res = await fetch('/api/admin/cookies', {
+          headers: buildAdminHeaders(tokenOverride),
+        });
+        if (res.status === 401) {
+          setAdminToken(null);
+          setAuthState({ authRequired: true, authenticated: false });
+          return;
+        }
+        if (res.ok) {
+          const nextStatus = (await res.json()) as CookieStatus;
+          setCookieStatus(nextStatus);
+          if (nextStatus.authUser) setAuthUser(nextStatus.authUser);
+        }
+      } catch {
+        // Ignore transient network error
+      }
+    },
+    [buildAdminHeaders],
+  );
 
   useEffect(() => {
     fetch('/api/auth/status')
@@ -70,11 +178,17 @@ export default function App() {
         }
       })
       .catch(() => {});
-  }, []);
+    void fetchModels(false);
+  }, [fetchModels, refreshCookieStatus]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
   }, [isDark]);
+
+  function openInPlayground(preset: PresetKey, modelId?: string) {
+    setLaunchSpec({ preset, model: modelId, nonce: Date.now() });
+    setActiveView('playground');
+  }
 
   async function handleSaveCookies(e: FormEvent) {
     e.preventDefault();
@@ -122,7 +236,7 @@ export default function App() {
       setPsid('');
       setPsidts('');
       setCookieStatus(body);
-      setModelsRefreshSignal((s) => s + 1);
+      void fetchModels(true);
       const count = body.availableModels?.length || 0;
       setFeedback({
         type: 'ok',
@@ -148,7 +262,7 @@ export default function App() {
     }
     if (res.ok) {
       setCookieStatus((await res.json()) as CookieStatus);
-      setModelsRefreshSignal((s) => s + 1);
+      void fetchModels(true);
       setFeedback({ type: 'ok', text: 'Cleared encrypted runtime cookies.' });
     }
   }
@@ -171,73 +285,45 @@ export default function App() {
     void refreshCookieStatus(nextToken);
   }
 
-  function getSnippet(tab: SnippetTab): string {
+  function getAdminSnippet(tab: SnippetTab): string {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const generateUrl = `${origin}/api/generate`;
-    const openaiBase = `${origin}/v1`;
-
-    if (tab === 'python') {
-      return `import requests
-
-resp = requests.post(
-    "${generateUrl}",
-    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
-    data={
-        "prompt": "Extract the fields from this image into JSON.",
-        "model": "gemini-auto",   # or gemini-pro / gemini-flash / gemini-thinking
-        "json_mode": "true",
-    },
-    files=[("files", ("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"))],
-    timeout=90,
-)
-resp.raise_for_status()
-print(resp.json()["text"])`;
+    if (tab === 'multipart') {
+      return `curl -X POST "${origin}/api/generate" \\
+  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\
+  -F "prompt=Extract structured JSON from this image" \\
+  -F "model=gemini-auto" \\
+  -F "json_mode=true" \\
+  -F "files=@document.jpg"`;
     }
-
     if (tab === 'openai') {
       return `from openai import OpenAI
 
-client = OpenAI(base_url="${openaiBase}", api_key="YOUR_APP_PASSWORD")
+client = OpenAI(base_url="${origin}/v1", api_key="YOUR_APP_PASSWORD")
 resp = client.chat.completions.create(
-    model="gemini-auto",  # or gemini-pro / gemini-flash / gemini-thinking
-    messages=[{"role": "user", "content": "Return JSON with status=ok"}],
-    response_format={"type": "json_object"},
+    model="gemini-auto",
+    messages=[{"role": "user", "content": "Hello!"}],
 )
 print(resp.choices[0].message.content)`;
     }
+    if (tab === 'claude') {
+      return `import anthropic
 
-    if (tab === 'curl-image') {
-      return `curl -X POST "${generateUrl}" \\
-  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\
-  -F "prompt=Describe the contents of this image" \\
-  -F "model=gemini-auto" \\
-  -F "files=@photo.jpg"`;
+client = anthropic.Anthropic(base_url="${origin}", api_key="YOUR_APP_PASSWORD")
+msg = client.messages.create(
+    model="gemini-auto",
+    max_tokens=1024,
+    messages=[{"role": "user", "content": "Hello from Anthropic SDK!"}],
+)
+print(msg.content[0].text)`;
     }
-
-    if (tab === 'curl-openai') {
-      return `curl -X POST "${openaiBase}/chat/completions" \\
-  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\
+    return `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\
+  -H "x-goog-api-key: YOUR_APP_PASSWORD" \\
   -H "Content-Type: application/json" \\
-  -d '{"model":"gemini-auto","messages":[{"role":"user","content":"Hello!"}]}'`;
-    }
-
-    return `const form = new FormData();
-form.append("prompt", "Extract text from this photo");
-form.append("model", "gemini-auto");
-form.append("json_mode", "true");
-form.append("files", new Blob([imageBytes], { type: "image/jpeg" }), "photo.jpg");
-
-const res = await fetch("${generateUrl}", {
-  method: "POST",
-  headers: { Authorization: "Bearer YOUR_APP_PASSWORD" },
-  body: form,
-});
-const data = await res.json();
-console.log(data.text);`;
+  -d '{"contents":[{"role":"user","parts":[{"text":"Hello Gemini Native!"}]}]}'`;
   }
 
   async function handleCopySnippet() {
-    await navigator.clipboard.writeText(getSnippet(snippetTab));
+    await navigator.clipboard.writeText(getAdminSnippet(snippetTab));
     setCopiedSnippet(true);
     setTimeout(() => setCopiedSnippet(false), 1500);
   }
@@ -245,9 +331,11 @@ console.log(data.text);`;
   const isAdminLocked = authState.authRequired && !authState.authenticated;
 
   const statusLabel = !cookieStatus
-    ? 'Checking status...'
+    ? liveDiscovered
+      ? `Session Active${accountSlot ? ` · /u/${accountSlot}` : ''}`
+      : 'Admin Protected'
     : !cookieStatus.configured
-      ? 'Not Configured'
+      ? 'No Cookies Saved'
       : [
           cookieStatus.source === 'admin_store' ? 'Encrypted Store' : 'Env Fallback',
           cookieStatus.mode === 'header' ? 'Full Header' : 'Cookie Pair',
@@ -261,68 +349,93 @@ console.log(data.text);`;
     !saving &&
     (cookieMode === 'header' ? cookieHeader.trim().length > 0 : Boolean(psid.trim() && psidts.trim()));
 
+  const meta = VIEW_META[activeView];
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
         activeView={activeView}
         onSelectView={setActiveView}
-        authRequired={authState.authRequired}
-        authenticated={authState.authenticated}
-        onLogout={() => void handleLogout()}
-        primaryActionLabel={activeView === 'admin' ? 'Clear Cookies' : 'Clear Test'}
+        primaryActionLabel={activeView === 'admin' ? 'Clear Cookies' : 'Refresh Models'}
         onPrimaryAction={() => {
           if (activeView === 'admin') {
             void handleClearCookies();
           } else {
-            setClearSignal((c) => c + 1);
+            void fetchModels(true);
           }
         }}
         primaryActionDisabled={
           activeView === 'admin'
             ? isAdminLocked || cookieStatus?.source !== 'admin_store'
-            : activeView === 'test'
-              ? !testerHasContent
-              : true
+            : loadingModels
         }
       />
 
-      <main className="mx-auto max-w-[1200px] space-y-6 px-6 py-6">
+      <main className="mx-auto max-w-[1400px] space-y-6 px-6 py-6">
+        {/* Workspace Toolbar Header */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
           <div>
-            <h1 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-              {activeView === 'test'
-                ? 'Stateless Extraction Tester'
-                : activeView === 'admin'
-                  ? 'Cookie Admin & Script Gateway'
-                  : 'Python FastAPI Deployment Files'}
+            <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+              {meta.title}
             </h1>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {activeView === 'test'
-                ? 'Select any live Gemini model version, edit prompt or upload images, and run a single temporary turn'
-                : activeView === 'admin'
-                  ? 'Dual full-header or 1PSID/1PSIDTS encrypted cookie store + OpenAI & multipart API snippets'
-                  : 'Standalone Python FastAPI + gemini-webapi package ready for hosting'}
-            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">{meta.subtitle}</p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setIsDark((d) => !d)}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+              {statusLabel}
+            </span>
+
+            {authState.authRequired && authState.authenticated && (
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-red-400 hover:text-red-600 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsDark((d) => !d)}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
+            </button>
+          </div>
         </div>
 
-        {activeView === 'test' && (
-          <TesterView
+        {activeView === 'playground' && (
+          <PlaygroundView
             authState={authState}
             adminToken={adminToken}
-            clearSignal={clearSignal}
-            modelsRefreshSignal={modelsRefreshSignal}
-            onHasContentChange={setTesterHasContent}
+            models={models}
+            liveDiscovered={liveDiscovered}
+            loadingModels={loadingModels}
+            onRefreshModels={() => void fetchModels(true)}
+            launchSpec={launchSpec}
+            clearSignal={0}
+            apiKeyInput={apiKeyInput}
+            onApiKeyChange={setApiKeyInput}
           />
+        )}
+
+        {activeView === 'models' && (
+          <ModelsView
+            models={models}
+            liveDiscovered={liveDiscovered}
+            accountSlot={accountSlot}
+            loading={loadingModels}
+            onRefresh={() => void fetchModels(true)}
+            onTestModel={(preset, modelId) => openInPlayground(preset, modelId)}
+          />
+        )}
+
+        {activeView === 'docs' && (
+          <DocsView onOpenInPlayground={(preset) => openInPlayground(preset)} />
         )}
 
         {activeView === 'deploy' &&
@@ -338,17 +451,17 @@ console.log(data.text);`;
           ) : (
             <div className="mx-auto max-w-[960px] space-y-6">
               {!authState.authRequired && (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200">
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
                   <strong>APP_PASSWORD is not set.</strong> Set{' '}
                   <code className="font-mono">APP_PASSWORD</code> in your host environment
-                  variables to lock Cookie Admin and require Bearer/X-API-Key auth.
+                  variables to lock Cookie Admin and require API key authentication.
                 </div>
               )}
 
-              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
-                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
                       <KeyRound className="h-4 w-4" />
                     </div>
                     <div>
@@ -356,13 +469,12 @@ console.log(data.text);`;
                         Google Session Cookies
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Live-validated against Gemini, encrypted on disk, and never exposed back to
-                        the browser.
+                        Live-validated against Gemini, encrypted on disk, and never returned to the browser.
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                  <div className="flex items-center gap-1.5 font-mono text-xs font-medium text-slate-600 dark:text-slate-300">
                     <ShieldCheck
                       className={`h-4 w-4 ${
                         cookieStatus?.configured
@@ -370,19 +482,19 @@ console.log(data.text);`;
                           : 'text-slate-400'
                       }`}
                     />
-                    <span className="font-mono">{statusLabel}</span>
+                    <span>{statusLabel}</span>
                   </div>
                 </div>
 
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+                  <div className="inline-flex rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
                     <button
                       type="button"
                       onClick={() => setCookieMode('header')}
                       className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
                         cookieMode === 'header'
-                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                          ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                       }`}
                     >
                       Full Cookie Header (Recommended)
@@ -392,8 +504,8 @@ console.log(data.text);`;
                       onClick={() => setCookieMode('pair')}
                       className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
                         cookieMode === 'pair'
-                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+                          ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                       }`}
                     >
                       1PSID / 1PSIDTS Pair
@@ -409,7 +521,7 @@ console.log(data.text);`;
                         className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
                       >
                         Full Browser Cookie Header (from F12 &rarr; Network &rarr;{' '}
-                        <code className="font-mono">otAQ7b</code> Request Cookie header)
+                        <code className="font-mono">otAQ7b</code> Cookie header)
                       </label>
                       <textarea
                         id="cookie-header-input"
@@ -419,7 +531,7 @@ console.log(data.text);`;
                         onChange={(e) => setCookieHeader(e.target.value)}
                         placeholder="Paste full Cookie header: __Secure-1PSID=...; __Secure-1PSIDTS=...; NID=..."
                         required
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                       />
                     </div>
                   ) : (
@@ -439,7 +551,7 @@ console.log(data.text);`;
                           onChange={(e) => setPsid(e.target.value)}
                           placeholder="Paste __Secure-1PSID cookie value"
                           required
-                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                       </div>
 
@@ -458,7 +570,7 @@ console.log(data.text);`;
                           onChange={(e) => setPsidts(e.target.value)}
                           placeholder="Paste __Secure-1PSIDTS cookie value"
                           required
-                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                       </div>
                     </>
@@ -479,7 +591,7 @@ console.log(data.text);`;
                       value={authUser}
                       onChange={(e) => setAuthUser(e.target.value.replace(/[^\d]/g, ''))}
                       placeholder="Leave empty unless Gemini URL has /u/<number>/"
-                      className="w-full max-w-xs rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="w-full max-w-xs rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                     />
                   </div>
 
@@ -508,27 +620,25 @@ console.log(data.text);`;
                 </form>
               </section>
 
-              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      Call From External Scripts
+                      Quick Protocol Snippets
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Supports multipart <code className="font-mono">POST /api/generate</code> and
-                      OpenAI <code className="font-mono">POST /v1/chat/completions</code> with{' '}
-                      <code className="font-mono">Authorization: Bearer &lt;APP_PASSWORD&gt;</code>
+                      Call Multipart, OpenAI, Claude, or Gemini Native endpoints with your{' '}
+                      <code className="font-mono">APP_PASSWORD</code>.
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
                     {(
                       [
-                        ['python', 'Python Multipart'],
                         ['openai', 'OpenAI SDK'],
-                        ['curl-image', 'cURL + Image'],
-                        ['curl-openai', 'cURL OpenAI'],
-                        ['node', 'Node.js'],
+                        ['claude', 'Claude SDK'],
+                        ['gemini', 'Gemini Native'],
+                        ['multipart', 'Multipart cURL'],
                       ] as Array<[SnippetTab, string]>
                     ).map(([key, label]) => (
                       <button
@@ -537,8 +647,8 @@ console.log(data.text);`;
                         onClick={() => setSnippetTab(key)}
                         className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
                           snippetTab === key
-                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                         }`}
                       >
                         {label}
@@ -547,14 +657,14 @@ console.log(data.text);`;
                   </div>
                 </div>
 
-                <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                  {getSnippet(snippetTab)}
+                <pre className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                  {getAdminSnippet(snippetTab)}
                 </pre>
 
                 <div className="mt-3 flex items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
                   <span>
-                    Every call runs as a single temporary turn and immediately deletes the chat on
-                    completion.
+                    Every request across all 4 protocols runs in temporary mode and deletes the chat in{' '}
+                    <code className="font-mono">finally</code>.
                   </span>
                   <button
                     type="button"
@@ -562,14 +672,10 @@ console.log(data.text);`;
                     className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                       copiedSnippet
                         ? 'bg-emerald-700 text-white'
-                        : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                        : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
                     }`}
                   >
-                    {copiedSnippet ? (
-                      <Check className="h-3.5 w-3.5" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
+                    {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                     <span>{copiedSnippet ? 'Copied!' : 'Copy Snippet'}</span>
                   </button>
                 </div>

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Gemini Gateway · Tester &amp; Cookie Admin</title>
+    <title>Gemini Gateway · Studio &amp; Cookie Admin</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -16,9 +16,9 @@
     <header class="topbar">
       <span class="wordmark">Gemini Gateway</span>
       <nav class="topnav">
-        <button type="button" id="nav-test-btn" class="nav-link active">Test Extraction</button>
+        <button type="button" id="nav-test-btn" class="nav-link active">Playground</button>
         <button type="button" id="nav-admin-btn" class="nav-link">Cookie Admin</button>
-        <button type="button" id="theme-btn" class="nav-link">Dark Mode</button>
+        <button type="button" id="theme-btn" class="nav-link">Light Mode</button>
         <button type="button" id="logout-btn" class="nav-link hidden">Sign Out</button>
       </nav>
       <button type="button" id="primary-action-btn" class="btn-secondary">Clear Test</button>
@@ -145,14 +145,14 @@
         <section class="card">
           <div class="card-header">
             <div>
-              <h2>External Script Usage</h2>
-              <p class="muted">Supports <code class="mono">/api/generate</code> and OpenAI <code class="mono">/v1/chat/completions</code> with <code class="mono">Authorization: Bearer &lt;APP_PASSWORD&gt;</code>.</p>
+              <h2>External Script Usage (All 4 Protocols)</h2>
+              <p class="muted">Supports <code class="mono">/api/generate</code>, OpenAI <code class="mono">/v1/chat/completions</code>, Claude <code class="mono">/v1/messages</code>, and Gemini Native <code class="mono">/v1beta/models</code>.</p>
             </div>
             <div class="tab-group">
               <button type="button" data-tab="python" class="tab-btn active">Python Multipart</button>
               <button type="button" data-tab="openai" class="tab-btn">OpenAI SDK</button>
-              <button type="button" data-tab="curl-img" class="tab-btn">cURL + Image</button>
-              <button type="button" data-tab="curl-oai" class="tab-btn">cURL OpenAI</button>
+              <button type="button" data-tab="claude" class="tab-btn">Claude SDK</button>
+              <button type="button" data-tab="gemini" class="tab-btn">Gemini Native</button>
             </div>
           </div>
 

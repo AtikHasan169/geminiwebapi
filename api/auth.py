@@ -89,7 +89,7 @@ def require_admin_auth(request: Request) -> None:
 def require_api_or_admin_auth(request: Request) -> None:
     """
     Authenticate external script requests via Authorization: Bearer <APP_PASSWORD>,
-    X-API-Key: <APP_PASSWORD>, or an active admin session.
+    X-API-Key / x-api-key, x-goog-api-key, ?key=, or an active admin session.
     """
     if not is_auth_required():
         return
@@ -104,12 +104,20 @@ def require_api_or_admin_auth(request: Request) -> None:
     if api_key and verify_password(api_key):
         return
 
+    goog_key = request.headers.get("x-goog-api-key", "").strip()
+    if goog_key and verify_password(goog_key):
+        return
+
+    query_key = request.query_params.get("key", "").strip()
+    if query_key and verify_password(query_key):
+        return
+
     if verify_session_token(_extract_admin_token(request)):
         return
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Unauthorized. Provide Authorization: Bearer <APP_PASSWORD>, X-API-Key, or sign in.",
+        detail="Unauthorized. Provide Authorization: Bearer <APP_PASSWORD>, X-API-Key, x-goog-api-key, ?key=, or sign in.",
     )
 
 

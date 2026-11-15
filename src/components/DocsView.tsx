@@ -1,0 +1,210 @@
+import { useState } from 'react';
+import { Check, Copy, Play } from 'lucide-react';
+import type { PresetKey } from '../types.ts';
+
+interface DocsViewProps {
+  onOpenInPlayground: (preset: PresetKey) => void;
+}
+
+interface ProtocolCardSpec {
+  id: PresetKey;
+  title: string;
+  endpoints: string;
+  authSummary: string;
+  description: string;
+  snippet: string;
+}
+
+export function DocsView({ onOpenInPlayground }: DocsViewProps) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-host.example.com';
+
+  const protocols: ProtocolCardSpec[] = [
+    {
+      id: 'multipart',
+      title: '01. Multipart Form Extraction API',
+      endpoints: 'POST /api/generate',
+      authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key · Session',
+      description:
+        'Purpose-built for image extraction scripts. Sends prompt + up to 20 JPEG/PNG/WEBP files as standard multipart/form-data and returns clean text or auto-repaired JSON.',
+      snippet: `import requests
+
+resp = requests.post(
+    "${origin}/api/generate",
+    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
+    data={
+        "prompt": "Extract fields into JSON",
+        "model": "gemini-auto",   # gemini-pro | gemini-flash | gemini-thinking
+        "thinking": "false",
+        "json_mode": "true",
+    },
+    files=[("files", ("document.jpg", open("document.jpg", "rb"), "image/jpeg"))],
+    timeout=90,
+)
+print(resp.json()["text"])`,
+    },
+    {
+      id: 'openai',
+      title: '02. OpenAI Chat Completions Compatible',
+      endpoints: 'POST /v1/chat/completions · GET /v1/models',
+      authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key',
+      description:
+        'Drop-in replacement for official OpenAI Python/Node SDKs. Supports system + multi-turn messages, data:/http(s) image_url blocks, response_format json_object/json_schema, and SSE streaming.',
+      snippet: `from openai import OpenAI
+
+client = OpenAI(
+    base_url="${origin}/v1",
+    api_key="YOUR_APP_PASSWORD",
+)
+
+resp = client.chat.completions.create(
+    model="gemini-auto",
+    messages=[{"role": "user", "content": "Return JSON with status='ok'"}],
+    response_format={"type": "json_object"},
+)
+print(resp.choices[0].message.content)`,
+    },
+    {
+      id: 'claude',
+      title: '03. Anthropic Claude Messages Compatible',
+      endpoints: 'POST /v1/messages · POST /v1/messages/count_tokens · GET /claude/v1/models',
+      authSummary: 'x-api-key: <APP_PASSWORD> · Authorization: Bearer',
+      description:
+        'Compatible with the official Anthropic SDK and Claude Code clients. Supports top-level system strings/blocks, base64 or URL image content blocks, extended thinking, and Anthropic SSE events.',
+      snippet: `import anthropic
+
+client = anthropic.Anthropic(
+    base_url="${origin}",
+    api_key="YOUR_APP_PASSWORD",
+)
+
+msg = client.messages.create(
+    model="gemini-auto",
+    max_tokens=1024,
+    system="Respond concisely.",
+    messages=[{"role": "user", "content": "Summarize stateless gateways."}],
+)
+print(msg.content[0].text)`,
+    },
+    {
+      id: 'gemini',
+      title: '04. Google Gemini Native v1beta Compatible',
+      endpoints: 'GET /v1beta/models · POST /v1beta/models/{model}:generateContent · :streamGenerateContent',
+      authSummary: 'x-goog-api-key: <APP_PASSWORD> · ?key=<APP_PASSWORD>',
+      description:
+        'Matches Google Generative Language v1beta REST & GenAI SDK schemas. Accepts systemInstruction, contents[] with inlineData base64 images, generationConfig.responseMimeType, and SSE streaming.',
+      snippet: `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\
+  -H "x-goog-api-key: YOUR_APP_PASSWORD" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "contents": [{"role": "user", "parts": [{"text": "Hello Gemini!"}]}],
+    "generationConfig": {"responseMimeType": "application/json"}
+  }'`,
+    },
+  ];
+
+  async function handleCopy(id: string, text: string) {
+    await navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1400);
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Authentication & Architecture Strip */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Authentication &amp; Accepted Headers
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              When <code className="font-mono">APP_PASSWORD</code> is set on the server, all generation and
+              protocol model endpoints accept any of the standard SDK key mechanisms below:
+            </p>
+            <div className="mt-3 space-y-1.5 font-mono text-xs text-slate-800 dark:text-slate-200">
+              <div>
+                Authorization: Bearer &lt;APP_PASSWORD&gt; <span className="text-slate-500">· OpenAI / Multipart</span>
+              </div>
+              <div>
+                x-api-key: &lt;APP_PASSWORD&gt; <span className="text-slate-500">· Anthropic Claude SDK</span>
+              </div>
+              <div>
+                x-goog-api-key: &lt;APP_PASSWORD&gt; <span className="text-slate-500">· Google GenAI / ?key=</span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Stateless Execution Guarantee
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+              Every call across all four API protocols executes inside an isolated single-turn context with{' '}
+              <code className="font-mono">temporary=1</code> enabled, cleans Google web citation markers and code
+              fence artifacts, persists rotated session cookies automatically, and deletes the Gemini conversation (
+              <code className="font-mono">GzXR5e</code>) plus temporary image files in <code className="font-mono">finally</code>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Protocol Reference Cards */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+        {protocols.map((proto) => (
+          <section
+            key={proto.id}
+            className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]"
+          >
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{proto.title}</h3>
+                  <div className="mt-1 font-mono text-xs text-emerald-700 dark:text-emerald-400">
+                    {proto.endpoints}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenInPlayground(proto.id)}
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                >
+                  <Play className="h-3 w-3" />
+                  <span>Open in Playground</span>
+                </button>
+              </div>
+
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                {proto.description}
+              </p>
+
+              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                Auth: {proto.authSummary}
+              </div>
+
+              <pre className="max-h-[260px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3.5 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                {proto.snippet}
+              </pre>
+            </div>
+
+            <div className="mt-3 flex justify-end">
+              <button
+                type="button"
+                onClick={() => void handleCopy(proto.id, proto.snippet)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+              >
+                {copiedId === proto.id ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedId === proto.id ? 'Copied' : 'Copy Snippet'}</span>
+              </button>
+            </div>
+          </section>
+        ))}
+      </div>
+    </div>
+  );
+}

@@ -1,56 +1,20 @@
-# Gemini Gateway · Stateless Multi-Model Backend & Cookie Admin
+# Gemini Gateway · Dark Obsidian Developer Studio & 4-Protocol API
 
-A lightweight, hostable multimodal backend that turns your Google Gemini web session cookies into both a simple multipart extraction endpoint (`POST /api/generate`) and an OpenAI-compatible API (`POST /v1/chat/completions`, `GET /v1/models`) — with **single-request execution + immediate chat deletion**.
+A hostable multimodal backend and developer studio that turns your Google Gemini web session cookies into four standard API protocols — **Multipart**, **OpenAI**, **Anthropic Claude**, and **Google Gemini Native** — with strict **single-request execution + immediate chat deletion**.
 
 ---
 
 ## Features
 
-- **Public Test Extraction UI**: Choose from live discovered account models (`gemini-auto`, `Pro`, `Flash`, `Thinking`, plus account-specific versions), toggle **Extended Thinking** or **Strict JSON Mode**, edit or **Reset to Default** the prompt, attach/paste images, and inspect cleaned output.
+- **Postman-Style API Playground (Public)**:
+  - Interactive request workbench supporting HTTP Method, editable URL path, editable Headers key-value table, raw JSON / Multipart Form body editors, live `cURL` / Python / Node.js snippet generation, and a real response inspector with HTTP status, millisecond timing, payload size, and headers.
+- **Live Model Registry & Explorer (`/api/models`)**:
+  - Dynamically discovers models available on the authenticated Google account (`otAQ7b`) alongside smart tier aliases (`gemini-auto`, `gemini-pro`, `gemini-flash`, `gemini-thinking`).
+- **4-Protocol API Gateway (Node.js + Python FastAPI)**:
+  - **Multipart**: `POST /api/generate`
+  - **OpenAI Compatible**: `GET /v1/models`, `POST /v1/chat/completions` (`messages`, `image_url`, `response_format`, `stream: true|false`)
+  - **Anthropic Claude Compatible**: `GET /claude/v1/models`, `POST /v1/messages`, `POST /v1/messages/count_tokens` (`x-api-key`, `system`, base64/URL `image` blocks, `thinking`, SSE streaming)
+  - **Google Gemini Native Compatible**: `GET /v1beta/models`, `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent` (`x-goog-api-key` or `?key=`, `systemInstruction`, `contents`, `inlineData`, `generationConfig`)
 - **Password-Protected Cookie Admin (`APP_PASSWORD`)**:
-  - Paste either a **Full Browser Cookie Header** (e.g., copied from `otAQ7b` in DevTools) or the **`__Secure-1PSID` + `__Secure-1PSIDTS` pair**, plus an optional Google account slot (`/u/<N>/`).
-  - Validates cookies live against Gemini on save, encrypts them at rest on server disk (`COOKIE_STORE_PATH`), and persists rotated cookies automatically. Raw cookies are never returned to the browser.
-- **Hardened Stateless Execution**:
-  - Automatic `RotateCookies` refresh, configurable retries (`GEMINI_MAX_RETRIES=3`), web citation artifact cleanup (`[cite: N]`, `[cite_start]`, `?code_reference`), and best-effort JSON repair when JSON mode is requested.
-  - Ephemeral `/tmp` image files are wiped in `finally:`, `temporary=True` is sent, and the Gemini chat (`cid`) is deleted immediately after every request.
-
----
-
-## API Endpoints (Bearer `<APP_PASSWORD>` or `X-API-Key`)
-
-- `GET /api/models` — Live model list discovered from the active Google account (`gemini-auto`, `gemini-pro`, `gemini-flash`, `gemini-thinking`, etc.).
-- `GET /v1/models` — OpenAI-compatible models list.
-- `POST /api/generate` — Multipart form (`prompt`, optional `files`/`images`, `model`, `thinking`, `json_mode`) returning `{ "success": true, "model": "...", "text": "..." }`.
-- `POST /v1/chat/completions` — OpenAI-compatible chat completions supporting text, `image_url` (`data:` base64 and `http(s):` URLs), `response_format`, `reasoning_effort`, and `stream: true | false`.
-
----
-
-## Example External Script Calls
-
-### Multipart (`POST /api/generate`)
-```python
-import requests
-
-resp = requests.post(
-    "https://your-host.example.com/api/generate",
-    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
-    data={"prompt": "Extract fields into JSON", "model": "gemini-auto", "json_mode": "true"},
-    files=[("files", ("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"))],
-    timeout=90,
-)
-resp.raise_for_status()
-print(resp.json()["text"])
-```
-
-### OpenAI SDK (`POST /v1/chat/completions`)
-```python
-from openai import OpenAI
-
-client = OpenAI(base_url="https://your-host.example.com/v1", api_key="YOUR_APP_PASSWORD")
-resp = client.chat.completions.create(
-    model="gemini-auto",
-    messages=[{"role": "user", "content": "Return JSON with ok=true"}],
-    response_format={"type": "json_object"},
-)
-print(resp.choices[0].message.content)
-```
+  - Paste either a **Full Browser Cookie Header** or the **`__Secure-1PSID` + `__Secure-1PSIDTS` pair**, plus an optional Google account slot (`/u/<N>/`).
+  - Live-validated against Gemini, encrypted on server disk (`COOKIE_STORE_PATH`), and auto-updated on `RotateCookies`.

@@ -41,6 +41,11 @@ export interface PublicModelInfo {
   displayName: string;
   category: 'auto' | 'pro' | 'flash' | 'thinking' | 'other';
   supportsThinking: boolean;
+  supportsVision: boolean;
+  protocols: Array<'multipart' | 'openai' | 'claude' | 'gemini'>;
+  isAvailable: boolean;
+  isAlias: boolean;
+  description: string;
 }
 
 export interface DiscoveredModel {
@@ -406,6 +411,13 @@ export function classifyModelCategory(name: string): PublicModelInfo['category']
   return 'other';
 }
 
+const ALL_PROTOCOLS: Array<'multipart' | 'openai' | 'claude' | 'gemini'> = [
+  'multipart',
+  'openai',
+  'claude',
+  'gemini',
+];
+
 export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModelInfo[] {
   const seen = new Set<string>();
   const list: PublicModelInfo[] = [
@@ -414,6 +426,11 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
       displayName: 'Gemini Auto (Account Default)',
       category: 'auto',
       supportsThinking: true,
+      supportsVision: true,
+      protocols: ALL_PROTOCOLS,
+      isAvailable: true,
+      isAlias: true,
+      description: 'Routes to your Google account default model tier automatically.',
     },
   ];
   seen.add('gemini-auto');
@@ -428,17 +445,44 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
       displayName: m.displayName || m.modelName,
       category: classifyModelCategory(`${m.modelName} ${m.displayName}`),
       supportsThinking: true,
+      supportsVision: true,
+      protocols: ALL_PROTOCOLS,
+      isAvailable: true,
+      isAlias: false,
+      description: m.description || `Discovered live from Google account (${m.modelId}).`,
     });
   }
 
   for (const alias of [
-    { id: 'gemini-pro', displayName: 'Gemini Pro (Best Available Pro)', category: 'pro' as const },
-    { id: 'gemini-flash', displayName: 'Gemini Flash (Fast)', category: 'flash' as const },
-    { id: 'gemini-thinking', displayName: 'Gemini Thinking (Extended Reasoning)', category: 'thinking' as const },
+    {
+      id: 'gemini-pro',
+      displayName: 'Gemini Pro (Best Available Pro)',
+      category: 'pro' as const,
+      description: 'Selects the highest available Pro/Advanced tier on your account.',
+    },
+    {
+      id: 'gemini-flash',
+      displayName: 'Gemini Flash (Fast)',
+      category: 'flash' as const,
+      description: 'Selects the fastest available Flash tier on your account.',
+    },
+    {
+      id: 'gemini-thinking',
+      displayName: 'Gemini Thinking (Extended Reasoning)',
+      category: 'thinking' as const,
+      description: 'Enables extended reasoning mode on the best compatible model.',
+    },
   ]) {
     if (!seen.has(alias.id)) {
       seen.add(alias.id);
-      list.push({ ...alias, supportsThinking: true });
+      list.push({
+        ...alias,
+        supportsThinking: true,
+        supportsVision: true,
+        protocols: ALL_PROTOCOLS,
+        isAvailable: true,
+        isAlias: true,
+      });
     }
   }
 

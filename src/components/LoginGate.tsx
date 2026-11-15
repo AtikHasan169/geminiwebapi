@@ -42,9 +42,9 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
   }
 
   return (
-    <div className="mx-auto my-10 w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+    <div className="mx-auto my-10 w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111827]">
       <div className="mb-4 flex items-center gap-2.5">
-        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400">
+        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
           <Lock className="h-4 w-4" />
         </div>
         <div>
@@ -52,7 +52,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
             Cookie Admin Sign In
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Enter APP_PASSWORD to manage server cookies
+            Enter APP_PASSWORD to unlock admin settings
           </p>
         </div>
       </div>
@@ -73,7 +73,7 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Enter secure password"
             required
-            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
           />
         </div>
 

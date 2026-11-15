@@ -1,0 +1,1465 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { DragEvent } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  Copy,
+  ImagePlus,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import type {
+  AuthStatus,
+  HeaderRow,
+  PlaygroundLaunchSpec,
+  PresetKey,
+  PublicModelInfo,
+} from '../types.ts';
+
+export const DEFAULT_EXTRACTION_PROMPT = `Extract all visible text and structured fields from the provided image(s) into clean JSON.
+
+Rules:
+- Preserve exact Bengali and English names from printed fields (ignore handwritten signatures).
+- Convert all ID numbers and dates to English digits (0-9), with spaces removed from ID numbers.
+- Format all dates as DD-MM-YYYY.
+- Return ONLY valid JSON with no markdown explanation.`;
+
+interface StagedImage {
+  id: string;
+  blob: Blob;
+  previewUrl: string;
+  name: string;
+  compressedBytes: number;
+  base64: string;
+}
+
+interface HttpResponseState {
+  status: number;
+  statusText: string;
+  durationMs: number;
+  sizeBytes: number;
+  headers: Array<[string, string]>;
+  rawText: string;
+  prettyText: string;
+  isJson: boolean;
+  isSse: boolean;
+  sseCombinedText?: string;
+}
+
+interface HistoryEntry {
+  id: string;
+  method: 'GET' | 'POST';
+  path: string;
+  preset: PresetKey;
+  status: number;
+  durationMs: number;
+  timestamp: string;
+  headers: HeaderRow[];
+  rawBody: string;
+}
+
+const MAX_DIMENSION = 1600;
+const JPEG_QUALITY = 0.8;
+const MAX_TOTAL_BYTES = 4_500_000;
+const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode image as base64.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function compressForUpload(file: File): Promise<StagedImage> {
+  if (!ALLOWED_MIME_TYPES.has(file.type)) {
+    throw new Error(`Unsupported file type (${file.type || 'unknown'}). Use JPEG, PNG, or WEBP.`);
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Unable to decode "${file.name}".`));
+      el.src = objectUrl;
+    });
+
+    let width = img.naturalWidth || img.width;
+    let height = img.naturalHeight || img.height;
+    if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
+      if (width >= height) {
+        height = Math.round((height * MAX_DIMENSION) / width);
+        width = MAX_DIMENSION;
+      } else {
+        width = Math.round((width * MAX_DIMENSION) / height);
+        height = MAX_DIMENSION;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable.');
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (res) => (res ? resolve(res) : reject(new Error('Image compression failed.'))),
+        'image/jpeg',
+        JPEG_QUALITY,
+      );
+    });
+
+    const base64 = await blobToBase64(blob);
+
+    return {
+      id: crypto.randomUUID(),
+      blob,
+      previewUrl: URL.createObjectURL(blob),
+      name: file.name || 'image.jpg',
+      compressedBytes: blob.size,
+      base64,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function buildPresetConfig(
+  preset: PresetKey,
+  modelId: string,
+  apiKey: string,
+): {
+  method: 'GET' | 'POST';
+  path: string;
+  bodyMode: 'multipart' | 'json' | 'none';
+  headers: HeaderRow[];
+  rawBody: string;
+} {
+  const keyVal = apiKey.trim() || 'YOUR_APP_PASSWORD';
+
+  if (preset === 'multipart') {
+    return {
+      method: 'POST',
+      path: '/api/generate',
+      bodyMode: 'multipart',
+      headers: [
+        {
+          id: crypto.randomUUID(),
+          key: 'Authorization',
+          value: `Bearer ${keyVal}`,
+          enabled: Boolean(apiKey.trim()),
+        },
+      ],
+      rawBody: '',
+    };
+  }
+
+  if (preset === 'openai') {
+    return {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      bodyMode: 'json',
+      headers: [
+        { id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true },
+        { id: crypto.randomUUID(), key: 'Authorization', value: `Bearer ${keyVal}`, enabled: true },
+      ],
+      rawBody: JSON.stringify(
+        {
+          model: modelId,
+          messages: [
+            { role: 'system', content: 'Be concise and accurate.' },
+            { role: 'user', content: 'Return a JSON object with status="ok" and greeting="Hello".' },
+          ],
+          response_format: { type: 'json_object' },
+          stream: false,
+        },
+        null,
+        2,
+      ),
+    };
+  }
+
+  if (preset === 'claude') {
+    return {
+      method: 'POST',
+      path: '/v1/messages',
+      bodyMode: 'json',
+      headers: [
+        { id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true },
+        { id: crypto.randomUUID(), key: 'x-api-key', value: keyVal, enabled: true },
+        { id: crypto.randomUUID(), key: 'anthropic-version', value: '2023-06-01', enabled: true },
+      ],
+      rawBody: JSON.stringify(
+        {
+          model: modelId,
+          max_tokens: 1024,
+          system: 'Respond clearly in plain technical prose.',
+          messages: [{ role: 'user', content: 'Explain why stateless single-turn chats prevent context bleed.' }],
+          stream: false,
+        },
+        null,
+        2,
+      ),
+    };
+  }
+
+  if (preset === 'gemini') {
+    return {
+      method: 'POST',
+      path: `/v1beta/models/${modelId}:generateContent`,
+      bodyMode: 'json',
+      headers: [
+        { id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true },
+        { id: crypto.randomUUID(), key: 'x-goog-api-key', value: keyVal, enabled: true },
+      ],
+      rawBody: JSON.stringify(
+        {
+          systemInstruction: {
+            parts: [{ text: 'Respond strictly with valid JSON.' }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: 'List 3 benefits of stateless gateway APIs in a JSON array named "benefits".' }],
+            },
+          ],
+          generationConfig: {
+            responseMimeType: 'application/json',
+          },
+        },
+        null,
+        2,
+      ),
+    };
+  }
+
+  if (preset === 'models-openai') {
+    return {
+      method: 'GET',
+      path: '/v1/models',
+      bodyMode: 'none',
+      headers: [
+        { id: crypto.randomUUID(), key: 'Authorization', value: `Bearer ${keyVal}`, enabled: true },
+      ],
+      rawBody: '',
+    };
+  }
+
+  if (preset === 'models-gateway') {
+    return {
+      method: 'GET',
+      path: '/api/models',
+      bodyMode: 'none',
+      headers: [],
+      rawBody: '',
+    };
+  }
+
+  return {
+    method: 'GET',
+    path: '/api/health',
+    bodyMode: 'none',
+    headers: [],
+    rawBody: '',
+  };
+}
+
+function extractSseCombinedText(rawText: string): string | undefined {
+  const parts: string[] = [];
+  for (const line of rawText.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(data) as Record<string, unknown>;
+      // OpenAI delta
+      const choices = parsed.choices as Array<{ delta?: { content?: string } }> | undefined;
+      if (choices?.[0]?.delta?.content) parts.push(choices[0].delta.content);
+      // Claude delta
+      const delta = parsed.delta as { type?: string; text?: string } | undefined;
+      if (delta?.type === 'text_delta' && delta.text) parts.push(delta.text);
+      // Gemini candidate
+      const candidates = parsed.candidates as
+        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | undefined;
+      const gText = candidates?.[0]?.content?.parts?.[0]?.text;
+      if (gText) parts.push(gText);
+    } catch {
+      // Ignore partial frame
+    }
+  }
+  return parts.length > 0 ? parts.join('') : undefined;
+}
+
+const PRESET_LABELS: Array<{ id: PresetKey; label: string }> = [
+  { id: 'multipart', label: 'Multipart' },
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'claude', label: 'Claude' },
+  { id: 'gemini', label: 'Gemini Native' },
+  { id: 'models-gateway', label: 'Models API' },
+  { id: 'models-openai', label: 'OpenAI Models' },
+  { id: 'health', label: 'Health' },
+];
+
+interface PlaygroundViewProps {
+  authState: AuthStatus;
+  adminToken?: string | null;
+  models: PublicModelInfo[];
+  liveDiscovered: boolean;
+  loadingModels: boolean;
+  onRefreshModels: () => void;
+  launchSpec: PlaygroundLaunchSpec | null;
+  clearSignal: number;
+  apiKeyInput: string;
+  onApiKeyChange: (val: string) => void;
+}
+
+export function PlaygroundView({
+  authState,
+  adminToken,
+  models,
+  liveDiscovered,
+  loadingModels,
+  onRefreshModels,
+  launchSpec,
+  clearSignal,
+  apiKeyInput,
+  onApiKeyChange,
+}: PlaygroundViewProps) {
+  const [preset, setPreset] = useState<PresetKey>('multipart');
+  const [method, setMethod] = useState<'GET' | 'POST'>('POST');
+  const [path, setPath] = useState('/api/generate');
+  const [bodyMode, setBodyMode] = useState<'multipart' | 'json' | 'none'>('multipart');
+  const [headers, setHeaders] = useState<HeaderRow[]>(() =>
+    buildPresetConfig('multipart', 'gemini-auto', '').headers,
+  );
+
+  // Multipart fields
+  const [selectedModel, setSelectedModel] = useState('gemini-auto');
+  const [thinking, setThinking] = useState(false);
+  const [jsonMode, setJsonMode] = useState(false);
+  const [prompt, setPrompt] = useState(DEFAULT_EXTRACTION_PROMPT);
+  const [images, setImages] = useState<StagedImage[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+
+  // JSON Body field
+  const [rawBody, setRawBody] = useState('');
+  const [streamSse, setStreamSse] = useState(false);
+
+  // Workbench Tabs & Snippets
+  const [reqTab, setReqTab] = useState<'body' | 'headers' | 'snippet' | 'history'>('body');
+  const [snippetLang, setSnippetLang] = useState<'curl' | 'python' | 'node'>('curl');
+  const [respTab, setRespTab] = useState<'pretty' | 'raw' | 'headers'>('pretty');
+
+  // Execution & Response state
+  const [running, setRunning] = useState(false);
+  const [clientError, setClientError] = useState('');
+  const [response, setResponse] = useState<HttpResponseState | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const jsonImageInputRef = useRef<HTMLInputElement | null>(null);
+
+  const applyPreset = useCallback(
+    (nextPreset: PresetKey, modelOverride?: string) => {
+      const targetModel = modelOverride || selectedModel || 'gemini-auto';
+      const cfg = buildPresetConfig(nextPreset, targetModel, apiKeyInput);
+      setPreset(nextPreset);
+      setMethod(cfg.method);
+      setPath(cfg.path);
+      setBodyMode(cfg.bodyMode);
+      setHeaders(cfg.headers);
+      setRawBody(cfg.rawBody);
+      setStreamSse(false);
+      setClientError('');
+      if (modelOverride) setSelectedModel(modelOverride);
+      if (cfg.bodyMode === 'none') {
+        setReqTab('headers');
+      } else {
+        setReqTab('body');
+      }
+    },
+    [apiKeyInput, selectedModel],
+  );
+
+  useEffect(() => {
+    if (!launchSpec) return;
+    applyPreset(launchSpec.preset, launchSpec.model);
+  }, [launchSpec, applyPreset]);
+
+  useEffect(() => {
+    if (clearSignal === 0) return;
+    setImages((prev) => {
+      prev.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      return [];
+    });
+    setPrompt(DEFAULT_EXTRACTION_PROMPT);
+    setResponse(null);
+    setClientError('');
+  }, [clearSignal]);
+
+  // Keep auth header synced when apiKeyInput updates
+  function handleApiKeyUpdate(nextVal: string) {
+    onApiKeyChange(nextVal);
+    const trimmed = nextVal.trim();
+    setHeaders((prev) =>
+      prev.map((row) => {
+        const lower = row.key.trim().toLowerCase();
+        if (lower === 'authorization') {
+          return {
+            ...row,
+            value: `Bearer ${trimmed || 'YOUR_APP_PASSWORD'}`,
+            enabled: bodyMode === 'multipart' ? Boolean(trimmed) : row.enabled,
+          };
+        }
+        if (lower === 'x-api-key' || lower === 'x-goog-api-key') {
+          return {
+            ...row,
+            value: trimmed || 'YOUR_APP_PASSWORD',
+            enabled: true,
+          };
+        }
+        return row;
+      }),
+    );
+  }
+
+  // Sync model dropdown with JSON body or Gemini URL
+  function handleModelChange(nextModel: string) {
+    setSelectedModel(nextModel);
+    if (preset === 'gemini') {
+      setPath((prev) => {
+        const idx = prev.lastIndexOf(':');
+        const action = idx >= 0 ? prev.slice(idx) : ':generateContent';
+        return `/v1beta/models/${nextModel}${action}`;
+      });
+    } else if (bodyMode === 'json' && rawBody.trim()) {
+      try {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        parsed.model = nextModel;
+        setRawBody(JSON.stringify(parsed, null, 2));
+      } catch {
+        // Ignore if user has mid-edit invalid JSON
+      }
+    }
+  }
+
+  function handleStreamToggle(enabled: boolean) {
+    setStreamSse(enabled);
+    if (preset === 'gemini') {
+      setPath((prev) => {
+        const base = prev.includes(':') ? prev.slice(0, prev.lastIndexOf(':')) : `/v1beta/models/${selectedModel}`;
+        return `${base}:${enabled ? 'streamGenerateContent' : 'generateContent'}`;
+      });
+    } else if (bodyMode === 'json' && rawBody.trim()) {
+      try {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        parsed.stream = enabled;
+        setRawBody(JSON.stringify(parsed, null, 2));
+      } catch {
+        // Ignore invalid JSON
+      }
+    }
+  }
+
+  // Support Ctrl+V image paste in Multipart mode
+  useEffect(() => {
+    function handlePaste(e: ClipboardEvent) {
+      if (bodyMode !== 'multipart') return;
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const pasted: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const f = item.getAsFile();
+          if (f) pasted.push(f);
+        }
+      }
+      if (pasted.length > 0) {
+        void addFiles(pasted);
+      }
+    }
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [bodyMode]);
+
+  async function addFiles(fileList: FileList | File[]) {
+    setClientError('');
+    const nextBatch: StagedImage[] = [];
+    for (const file of Array.from(fileList)) {
+      try {
+        nextBatch.push(await compressForUpload(file));
+      } catch (err) {
+        setClientError((err as Error).message || 'Failed to read image.');
+      }
+    }
+    if (nextBatch.length > 0) {
+      setImages((prev) => [...prev, ...nextBatch]);
+    }
+  }
+
+  async function injectImageIntoJsonPayload(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    setClientError('');
+    try {
+      const processed = await compressForUpload(fileList[0]);
+      URL.revokeObjectURL(processed.previewUrl);
+      const parsed = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+
+      if (preset === 'openai') {
+        const msgs = Array.isArray(parsed.messages) ? [...parsed.messages] : [];
+        msgs.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Describe this attached image concisely.' },
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${processed.base64}` } },
+          ],
+        });
+        parsed.messages = msgs;
+      } else if (preset === 'claude') {
+        const msgs = Array.isArray(parsed.messages) ? [...parsed.messages] : [];
+        msgs.push({
+          role: 'user',
+          content: [
+            {
+              type: 'image',
+              source: { type: 'base64', media_type: 'image/jpeg', data: processed.base64 },
+            },
+            { type: 'text', text: 'Describe this attached image concisely.' },
+          ],
+        });
+        parsed.messages = msgs;
+      } else if (preset === 'gemini') {
+        const contents = Array.isArray(parsed.contents) ? [...parsed.contents] : [];
+        contents.push({
+          role: 'user',
+          parts: [
+            { text: 'Describe this attached image concisely.' },
+            { inlineData: { mimeType: 'image/jpeg', data: processed.base64 } },
+          ],
+        });
+        parsed.contents = contents;
+      }
+      setRawBody(JSON.stringify(parsed, null, 2));
+    } catch (err) {
+      setClientError((err as Error).message || 'Unable to embed image into JSON body.');
+    }
+  }
+
+  function removeImage(id: string) {
+    setImages((prev) => {
+      const target = prev.find((i) => i.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((i) => i.id !== id);
+    });
+  }
+
+  function handleDrop(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer.files?.length) {
+      void addFiles(e.dataTransfer.files);
+    }
+  }
+
+  function formatJsonBody() {
+    setClientError('');
+    try {
+      const parsed = JSON.parse(rawBody);
+      setRawBody(JSON.stringify(parsed, null, 2));
+    } catch (err) {
+      setClientError(`Invalid JSON syntax: ${(err as Error).message}`);
+    }
+  }
+
+  const totalBytes = images.reduce((sum, img) => sum + img.compressedBytes, 0);
+
+  async function handleSendRequest() {
+    if (running) return;
+    setClientError('');
+
+    if (bodyMode === 'multipart') {
+      if (!prompt.trim()) {
+        setClientError('Prompt cannot be empty.');
+        return;
+      }
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        setClientError('Total image payload exceeds 4.5 MB limit.');
+        return;
+      }
+    }
+
+    if (bodyMode === 'json' && method !== 'GET' && rawBody.trim()) {
+      try {
+        JSON.parse(rawBody);
+      } catch (err) {
+        setClientError(`Fix JSON syntax before sending: ${(err as Error).message}`);
+        return;
+      }
+    }
+
+    const requestHeaders: Record<string, string> = {};
+    for (const row of headers) {
+      if (!row.enabled || !row.key.trim()) continue;
+      const lower = row.key.trim().toLowerCase();
+      if (bodyMode === 'multipart' && lower === 'content-type') continue;
+      requestHeaders[row.key.trim()] = row.value;
+    }
+
+    if (adminToken && !requestHeaders['X-Admin-Token']) {
+      requestHeaders['X-Admin-Token'] = adminToken;
+    }
+    if (
+      authState.authRequired &&
+      !authState.authenticated &&
+      apiKeyInput.trim() &&
+      !requestHeaders.Authorization &&
+      !requestHeaders['X-API-Key'] &&
+      !requestHeaders['x-api-key'] &&
+      !requestHeaders['x-goog-api-key']
+    ) {
+      requestHeaders['X-API-Key'] = apiKeyInput.trim();
+    }
+
+    let fetchBody: FormData | string | undefined;
+    if (method !== 'GET') {
+      if (bodyMode === 'multipart') {
+        const form = new FormData();
+        form.append('prompt', prompt.trim());
+        form.append('model', selectedModel);
+        form.append('thinking', thinking ? 'true' : 'false');
+        form.append('json_mode', jsonMode ? 'true' : 'false');
+        images.forEach((img, idx) => {
+          form.append('files', img.blob, `image_${idx + 1}.jpg`);
+        });
+        fetchBody = form;
+      } else if (bodyMode === 'json') {
+        fetchBody = rawBody;
+      }
+    }
+
+    setRunning(true);
+    const startedAt = performance.now();
+
+    try {
+      const targetPath = path.startsWith('/') ? path : `/${path}`;
+      const res = await fetch(targetPath, {
+        method,
+        headers: requestHeaders,
+        body: fetchBody,
+      });
+      const rawText = await res.text();
+      const durationMs = Math.max(1, Math.round(performance.now() - startedAt));
+      const sizeBytes = new Blob([rawText]).size;
+      const respHeaders: Array<[string, string]> = [];
+      res.headers.forEach((val, key) => {
+        respHeaders.push([key, val]);
+      });
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isSse = contentType.includes('text/event-stream') || rawText.startsWith('data:') || rawText.startsWith('event:');
+
+      let prettyText = rawText;
+      let isJson = false;
+      let sseCombinedText: string | undefined;
+
+      if (isSse) {
+        sseCombinedText = extractSseCombinedText(rawText);
+      } else {
+        try {
+          const parsed = JSON.parse(rawText);
+          prettyText = JSON.stringify(parsed, null, 2);
+          isJson = true;
+        } catch {
+          prettyText = rawText;
+        }
+      }
+
+      setResponse({
+        status: res.status,
+        statusText: res.statusText || (res.ok ? 'OK' : 'Error'),
+        durationMs,
+        sizeBytes,
+        headers: respHeaders,
+        rawText,
+        prettyText,
+        isJson,
+        isSse,
+        sseCombinedText,
+      });
+
+      setHistory((prev) => [
+        {
+          id: crypto.randomUUID(),
+          method,
+          path: targetPath,
+          preset,
+          status: res.status,
+          durationMs,
+          timestamp: new Date().toLocaleTimeString(),
+          headers: headers.map((h) => ({ ...h })),
+          rawBody,
+        },
+        ...prev.slice(0, 14),
+      ]);
+    } catch (err) {
+      const msg = (err as Error).message || 'Network request failed.';
+      setClientError(
+        msg === 'Failed to fetch'
+          ? `Could not reach ${path}. Verify the server is running.`
+          : msg,
+      );
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const generatedSnippet = useMemo(() => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://your-host.example.com';
+    const targetUrl = `${origin}${path.startsWith('/') ? path : `/${path}`}`;
+    const activeHeaders = headers.filter((h) => h.enabled && h.key.trim());
+
+    if (snippetLang === 'curl') {
+      const headerLines = activeHeaders
+        .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+        .map((h) => `  -H "${h.key}: ${h.value}"`);
+      if (method === 'GET' || bodyMode === 'none') {
+        return [`curl -X ${method} "${targetUrl}"`, ...headerLines].join(' \\\n');
+      }
+      if (bodyMode === 'multipart') {
+        const lines = [
+          `curl -X POST "${targetUrl}"`,
+          ...headerLines,
+          `  -F "model=${selectedModel}"`,
+          `  -F "thinking=${thinking}"`,
+          `  -F "json_mode=${jsonMode}"`,
+          `  -F "prompt=${prompt.slice(0, 120).replace(/"/g, '\\"')}${prompt.length > 120 ? '...' : ''}"`,
+        ];
+        if (images.length > 0) lines.push(`  -F "files=@photo.jpg"`);
+        return lines.join(' \\\n');
+      }
+      return [
+        `curl -X ${method} "${targetUrl}"`,
+        ...headerLines,
+        `  -d '${rawBody.replace(/'/g, "'\\''")}'`,
+      ].join(' \\\n');
+    }
+
+    if (snippetLang === 'python') {
+      const hdrObj = Object.fromEntries(
+        activeHeaders
+          .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+          .map((h) => [h.key, h.value]),
+      );
+      if (method === 'GET' || bodyMode === 'none') {
+        return `import requests\n\nresp = requests.get(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    timeout=30,\n)\nprint(resp.status_code, resp.json())`;
+      }
+      if (bodyMode === 'multipart') {
+        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking": "${thinking}",\n        "json_mode": "${jsonMode}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+      }
+      return `import requests\n\npayload = ${rawBody || '{}'}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
+    }
+
+    const hdrObj = Object.fromEntries(
+      activeHeaders
+        .filter((h) => !(bodyMode === 'multipart' && h.key.toLowerCase() === 'content-type'))
+        .map((h) => [h.key, h.value]),
+    );
+    if (method === 'GET' || bodyMode === 'none') {
+      return `const res = await fetch("${targetUrl}", {\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n});\nconsole.log(res.status, await res.json());`;
+    }
+    if (bodyMode === 'multipart') {
+      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking", "${thinking}");\nform.append("json_mode", "${jsonMode}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
+    }
+    return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${rawBody || '{}'}),\n});\nconsole.log(res.status, await res.text());`;
+  }, [snippetLang, method, path, headers, bodyMode, rawBody, selectedModel, thinking, jsonMode, prompt, images.length]);
+
+  async function copyText(key: string, text: string) {
+    await navigator.clipboard.writeText(text);
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1400);
+  }
+
+  const statusToneClass = !response
+    ? 'text-slate-400'
+    : response.status >= 200 && response.status < 300
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : response.status >= 400 && response.status < 500
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-red-600 dark:text-red-400';
+
+  return (
+    <div className="space-y-4">
+      {/* Top Request Controls Bar */}
+      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+            {PRESET_LABELS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => applyPreset(item.id)}
+                className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  preset === item.id
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span>{liveDiscovered ? 'Live Account Registry' : 'Default Model Aliases'}</span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={onRefreshModels}
+              disabled={loadingModels}
+              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-emerald-600 disabled:opacity-50 dark:text-slate-300 dark:hover:text-emerald-400"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
+              <span>Sync Models</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+          <div className="flex flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16]">
+            <select
+              aria-label="HTTP Method"
+              value={method}
+              onChange={(e) => setMethod(e.target.value as 'GET' | 'POST')}
+              className="border-r border-slate-200 bg-slate-100 px-3 py-2 font-mono text-xs font-semibold text-emerald-700 outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-emerald-400"
+            >
+              <option value="POST">POST</option>
+              <option value="GET">GET</option>
+            </select>
+            <input
+              type="text"
+              aria-label="Request Path"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="/v1/chat/completions"
+              className="w-full bg-transparent px-3 py-2 font-mono text-xs text-slate-900 outline-none dark:text-slate-100"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
+            {authState.authRequired && !authState.authenticated && (
+              <input
+                type="password"
+                aria-label="API Key or APP_PASSWORD"
+                value={apiKeyInput}
+                onChange={(e) => handleApiKeyUpdate(e.target.value)}
+                placeholder="APP_PASSWORD / API Key"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 sm:w-48 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+              />
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleSendRequest()}
+              disabled={running}
+              className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-700 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>{running ? 'Sending...' : 'Send Request'}</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Split Postman Request / Response Workbench */}
+      <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(420px,49%)_1fr]">
+        {/* Left Pane: Request Builder */}
+        <section className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ['body', 'Body'],
+                  ['headers', `Headers (${headers.filter((h) => h.enabled).length})`],
+                  ['snippet', 'Code Snippet'],
+                  ['history', `History (${history.length})`],
+                ] as Array<[typeof reqTab, string]>
+              ).map(([tabKey, label]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setReqTab(tabKey)}
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    reqTab === tabKey
+                      ? 'bg-slate-100 text-slate-950 dark:bg-[#1E293B] dark:text-white'
+                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {bodyMode !== 'none' && reqTab === 'body' && (
+              <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                {bodyMode === 'multipart' ? 'multipart/form-data' : 'application/json'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex-1 p-4">
+            {reqTab === 'body' && bodyMode === 'none' && (
+              <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                <code className="font-mono">{method}</code> requests do not send a request body. Edit headers or click{' '}
+                <strong>Send Request</strong>.
+              </div>
+            )}
+
+            {reqTab === 'body' && bodyMode === 'multipart' && (
+              <div className="space-y-4">
+                <div className="space-y-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                  <label
+                    htmlFor="playground-model-mp"
+                    className="block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                  >
+                    Model Version
+                  </label>
+                  <select
+                    id="playground-model-mp"
+                    value={selectedModel}
+                    onChange={(e) => handleModelChange(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                  >
+                    {models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id} — {m.displayName}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={thinking}
+                        onChange={(e) => setThinking(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
+                      />
+                      <span>Extended Thinking</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={jsonMode}
+                        onChange={(e) => setJsonMode(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
+                      />
+                      <span>Strict JSON Mode (Auto-Repair)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="playground-prompt"
+                      className="text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      Prompt
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setPrompt(DEFAULT_EXTRACTION_PROMPT)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>Reset Default</span>
+                    </button>
+                  </div>
+                  <textarea
+                    id="playground-prompt"
+                    rows={6}
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder="Enter instructions for Gemini..."
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs leading-relaxed text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Image Files (Optional)
+                    </span>
+                    <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      {images.length} {images.length === 1 ? 'file' : 'files'} ·{' '}
+                      {Math.round(totalBytes / 1024)} KB / 4,500 KB
+                    </span>
+                  </div>
+
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => fileInputRef.current?.click()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        fileInputRef.current?.click();
+                      }
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDrop}
+                    className={`flex cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed px-4 py-4 text-center text-xs font-medium transition-colors ${
+                      isDragging
+                        ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+                        : 'border-slate-300 bg-slate-50 text-slate-600 hover:border-slate-400 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-400 dark:hover:border-slate-600'
+                    }`}
+                  >
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files?.length) void addFiles(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <Upload className="h-4 w-4 shrink-0" />
+                    <span>Drop images, browse, or press Ctrl+V to paste</span>
+                  </div>
+
+                  {images.length > 0 && (
+                    <div className="grid grid-cols-3 gap-2 pt-1">
+                      {images.map((img, idx) => (
+                        <div
+                          key={img.id}
+                          className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-[#090D16]"
+                        >
+                          <div className="relative h-20 bg-slate-200 dark:bg-slate-800">
+                            <img
+                              src={img.previewUrl}
+                              alt={img.name}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removeImage(img.id)}
+                              aria-label={`Remove ${img.name}`}
+                              className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded bg-slate-950/80 text-white hover:bg-red-600"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                          <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                            <span>#{idx + 1}</span>
+                            <span className="tabular-nums">{Math.round(img.compressedBytes / 1024)} KB</span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {reqTab === 'body' && bodyMode === 'json' && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <select
+                      aria-label="Target Model"
+                      value={selectedModel}
+                      onChange={(e) => handleModelChange(e.target.value)}
+                      className="max-w-[220px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                    >
+                      {models.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.id}
+                        </option>
+                      ))}
+                    </select>
+
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={streamSse}
+                        onChange={(e) => handleStreamToggle(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <span>Stream SSE</span>
+                    </label>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={jsonImageInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        void injectImageIntoJsonPayload(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => jsonImageInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <ImagePlus className="h-3 w-3" />
+                      <span>Embed Image</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={formatJsonBody}
+                      className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Format JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyPreset(preset)}
+                      className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                <textarea
+                  aria-label="JSON Request Body"
+                  rows={16}
+                  spellCheck={false}
+                  value={rawBody}
+                  onChange={(e) => setRawBody(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                />
+              </div>
+            )}
+
+            {reqTab === 'headers' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                  <span>Configure HTTP headers sent with this request</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHeaders((prev) => [
+                        ...prev,
+                        { id: crypto.randomUUID(), key: '', value: '', enabled: true },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Plus className="h-3 w-3" />
+                    <span>Add Header</span>
+                  </button>
+                </div>
+
+                {headers.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    No custom headers configured. Click <strong>Add Header</strong> to add one.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {headers.map((row) => (
+                      <div key={row.id} className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={row.enabled}
+                          onChange={(e) =>
+                            setHeaders((prev) =>
+                              prev.map((h) => (h.id === row.id ? { ...h, enabled: e.target.checked } : h)),
+                            )
+                          }
+                          aria-label={`Enable header ${row.key}`}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600"
+                        />
+                        <input
+                          type="text"
+                          value={row.key}
+                          onChange={(e) =>
+                            setHeaders((prev) =>
+                              prev.map((h) => (h.id === row.id ? { ...h, key: e.target.value } : h)),
+                            )
+                          }
+                          placeholder="Header name"
+                          className="w-2/5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                        />
+                        <input
+                          type="text"
+                          value={row.value}
+                          onChange={(e) =>
+                            setHeaders((prev) =>
+                              prev.map((h) => (h.id === row.id ? { ...h, value: e.target.value } : h)),
+                            )
+                          }
+                          placeholder="Value"
+                          className="flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setHeaders((prev) => prev.filter((h) => h.id !== row.id))}
+                          aria-label={`Delete header ${row.key}`}
+                          className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-red-500 dark:hover:bg-slate-800"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {reqTab === 'snippet' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+                    {(
+                      [
+                        ['curl', 'cURL'],
+                        ['python', 'Python'],
+                        ['node', 'Node.js'],
+                      ] as const
+                    ).map(([lang, label]) => (
+                      <button
+                        key={lang}
+                        type="button"
+                        onClick={() => setSnippetLang(lang)}
+                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          snippetLang === lang
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void copyText('snippet', generatedSnippet)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+                  >
+                    {copiedKey === 'snippet' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                    <span>{copiedKey === 'snippet' ? 'Copied' : 'Copy Code'}</span>
+                  </button>
+                </div>
+
+                <pre className="max-h-[420px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                  {generatedSnippet}
+                </pre>
+              </div>
+            )}
+
+            {reqTab === 'history' && (
+              <div className="space-y-2">
+                {history.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
+                    Requests executed during this session will appear here for instant replay.
+                  </div>
+                ) : (
+                  history.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setPreset(item.preset);
+                        setMethod(item.method);
+                        setPath(item.path);
+                        setHeaders(item.headers);
+                        setRawBody(item.rawBody);
+                        setBodyMode(
+                          item.preset === 'multipart'
+                            ? 'multipart'
+                            : item.method === 'GET'
+                              ? 'none'
+                              : 'json',
+                        );
+                        setReqTab('body');
+                      }}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs transition-colors hover:border-emerald-500/60 dark:border-slate-800 dark:bg-[#090D16]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2 font-mono">
+                        <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                          {item.method}
+                        </span>
+                        <span className="truncate text-slate-800 dark:text-slate-200">{item.path}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+                        <span>{item.status}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{item.durationMs} ms</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{item.timestamp}</span>
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right Pane: Response Inspector */}
+        <section className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  ['pretty', 'Pretty'],
+                  ['raw', 'Raw'],
+                  ['headers', `Headers${response ? ` (${response.headers.length})` : ''}`],
+                ] as Array<[typeof respTab, string]>
+              ).map(([tabKey, label]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setRespTab(tabKey)}
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    respTab === tabKey
+                      ? 'bg-slate-100 text-slate-950 dark:bg-[#1E293B] dark:text-white'
+                      : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3 font-mono text-xs tabular-nums">
+              {response ? (
+                <>
+                  <span className={`font-semibold ${statusToneClass}`}>
+                    {response.status} {response.statusText}
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                    <Clock className="h-3 w-3" />
+                    {response.durationMs} ms
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-slate-600 dark:text-slate-300">
+                    {response.sizeBytes >= 1024
+                      ? `${(response.sizeBytes / 1024).toFixed(1)} KB`
+                      : `${response.sizeBytes} B`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void copyText('resp', response.prettyText || response.rawText)}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+                  >
+                    {copiedKey === 'resp' ? (
+                      <Check className="h-3 w-3 text-emerald-500" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>{copiedKey === 'resp' ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </>
+              ) : (
+                <span className="text-slate-500 dark:text-slate-400">Ready</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex-1 p-4">
+            {clientError && (
+              <div
+                role="alert"
+                className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/70 dark:bg-red-950/50 dark:text-red-300"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{clientError}</span>
+              </div>
+            )}
+
+            {running ? (
+              <div className="space-y-3 py-4">
+                <div className="h-4 w-1/2 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+                <div className="h-4 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+                <div className="h-4 w-5/6 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+                <div className="h-36 w-full animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+              </div>
+            ) : !response ? (
+              <div className="flex h-full min-h-[320px] flex-col items-center justify-center gap-2 text-center text-xs text-slate-500 dark:text-slate-400">
+                <p className="max-w-sm leading-relaxed">
+                  Select a protocol preset above (<strong>Multipart</strong>, <strong>OpenAI</strong>,{' '}
+                  <strong>Claude</strong>, or <strong>Gemini Native</strong>), inspect headers or body, and click{' '}
+                  <strong>Send Request</strong>.
+                </p>
+              </div>
+            ) : respTab === 'headers' ? (
+              <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-400">
+                    <tr>
+                      <th className="px-3 py-2 font-semibold">Header</th>
+                      <th className="px-3 py-2 font-semibold">Value</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono dark:divide-slate-800">
+                    {response.headers.map(([k, v]) => (
+                      <tr key={k}>
+                        <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">{k}</td>
+                        <td className="px-3 py-2 break-all text-slate-600 dark:text-slate-400">{v}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : respTab === 'raw' ? (
+              <pre className="max-h-[540px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                {response.rawText}
+              </pre>
+            ) : (
+              <div className="space-y-3">
+                {response.isSse && response.sseCombinedText && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/30">
+                    <div className="mb-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                      Assembled Stream Output
+                    </div>
+                    <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-slate-900 dark:text-slate-100">
+                      {response.sseCombinedText}
+                    </pre>
+                  </div>
+                )}
+                <pre className="max-h-[540px] overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+                  {response.prettyText}
+                </pre>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

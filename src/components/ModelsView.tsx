@@ -1,0 +1,322 @@
+import { useMemo, useState } from 'react';
+import { Check, Copy, Play, RefreshCw, Search } from 'lucide-react';
+import type { PresetKey, PublicModelInfo } from '../types.ts';
+
+interface ModelsViewProps {
+  models: PublicModelInfo[];
+  liveDiscovered: boolean;
+  accountSlot: string;
+  loading: boolean;
+  onRefresh: () => void;
+  onTestModel: (preset: PresetKey, modelId: string) => void;
+}
+
+type CategoryFilter = 'all' | 'auto' | 'pro' | 'flash' | 'thinking';
+type SchemaTab = 'gateway' | 'openai' | 'claude' | 'gemini';
+
+export function ModelsView({
+  models,
+  liveDiscovered,
+  accountSlot,
+  loading,
+  onRefresh,
+  onTestModel,
+}: ModelsViewProps) {
+  const [filter, setFilter] = useState<CategoryFilter>('all');
+  const [query, setQuery] = useState('');
+  const [schemaTab, setSchemaTab] = useState<SchemaTab>('gateway');
+  const [copiedSchema, setCopiedSchema] = useState(false);
+
+  const filteredModels = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return models.filter((m) => {
+      if (filter !== 'all' && m.category !== filter) return false;
+      if (!q) return true;
+      return `${m.id} ${m.displayName} ${m.description || ''}`.toLowerCase().includes(q);
+    });
+  }, [models, filter, query]);
+
+  const schemaJson = useMemo(() => {
+    if (schemaTab === 'gateway') {
+      return JSON.stringify(
+        {
+          models,
+          liveDiscovered,
+          accountSlot,
+          defaultModel: 'gemini-auto',
+        },
+        null,
+        2,
+      );
+    }
+    if (schemaTab === 'openai') {
+      return JSON.stringify(
+        {
+          object: 'list',
+          data: models.map((m) => ({
+            id: m.id,
+            object: 'model',
+            owned_by: 'google-gemini-web',
+          })),
+        },
+        null,
+        2,
+      );
+    }
+    if (schemaTab === 'claude') {
+      return JSON.stringify(
+        {
+          data: models.map((m) => ({
+            id: m.id,
+            display_name: m.displayName,
+            type: 'model',
+          })),
+          has_more: false,
+          first_id: models[0]?.id || 'gemini-auto',
+          last_id: models[models.length - 1]?.id || 'gemini-auto',
+        },
+        null,
+        2,
+      );
+    }
+    return JSON.stringify(
+      {
+        models: models.map((m) => ({
+          name: `models/${m.id}`,
+          version: '1.0',
+          displayName: m.displayName,
+          description: m.description || '',
+          supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+        })),
+      },
+      null,
+      2,
+    );
+  }, [schemaTab, models, liveDiscovered, accountSlot]);
+
+  async function handleCopySchema() {
+    await navigator.clipboard.writeText(schemaJson);
+    setCopiedSchema(true);
+    setTimeout(() => setCopiedSchema(false), 1400);
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* KPI Overview Strip */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Available Models</div>
+          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+            {models.length}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {models.filter((m) => !m.isAlias).length} live account ·{' '}
+            {models.filter((m) => m.isAlias).length} smart aliases
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Registry Source</div>
+          <div className="mt-1 text-lg font-semibold text-slate-900 dark:text-white">
+            {liveDiscovered ? 'Live Account Discovery' : 'Fallback Alias List'}
+          </div>
+          <div className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+            {accountSlot ? `Account slot /u/${accountSlot}` : 'Default slot (/app)'}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Protocol Coverage</div>
+          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+            4 / 4
+          </div>
+          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            Multipart · OpenAI · Claude · Gemini Native
+          </div>
+        </div>
+      </div>
+
+      {/* Filter & Model Table */}
+      <section className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+            {(
+              [
+                ['all', 'All'],
+                ['auto', 'Auto'],
+                ['pro', 'Pro'],
+                ['flash', 'Flash'],
+                ['thinking', 'Thinking'],
+              ] as Array<[CategoryFilter, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFilter(key)}
+                className={`whitespace-nowrap rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
+                  filter === key
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Filter model id or name..."
+                className="rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        {loading && models.length === 0 ? (
+          <div className="space-y-3 p-5">
+            <div className="h-9 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+            <div className="h-9 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+            <div className="h-9 animate-pulse rounded bg-slate-100 dark:bg-slate-800" />
+          </div>
+        ) : filteredModels.length === 0 ? (
+          <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+            No models matched your current filter. Try clearing the search box.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-400">
+                <tr>
+                  <th className="px-5 py-3 font-semibold">Model ID</th>
+                  <th className="px-4 py-3 font-semibold">Display Name</th>
+                  <th className="px-4 py-3 font-semibold">Tier &amp; Capabilities</th>
+                  <th className="px-5 py-3 text-right font-semibold">Test In Studio</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredModels.map((model) => (
+                  <tr
+                    key={model.id}
+                    className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                  >
+                    <td className="px-5 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {model.id}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        {model.displayName}
+                      </div>
+                      {model.description && (
+                        <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          {model.description}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-slate-600 dark:text-slate-400">
+                      {model.category} · {model.isAlias ? 'Smart Alias' : 'Account Model'} · Vision · Thinking
+                    </td>
+                    <td className="px-5 py-3 text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onTestModel('openai', model.id)}
+                          className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                        >
+                          <Play className="h-3 w-3" />
+                          <span>OpenAI</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onTestModel('claude', model.id)}
+                          className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                        >
+                          Claude
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onTestModel('gemini', model.id)}
+                          className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                        >
+                          Gemini
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Protocol Registry Schemas */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Endpoint Model List Schemas
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Inspect exact JSON payloads served by each protocol&apos;s models endpoint
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+              {(
+                [
+                  ['gateway', 'GET /api/models'],
+                  ['openai', 'GET /v1/models'],
+                  ['claude', 'GET /claude/v1/models'],
+                  ['gemini', 'GET /v1beta/models'],
+                ] as Array<[SchemaTab, string]>
+              ).map(([tabKey, label]) => (
+                <button
+                  key={tabKey}
+                  type="button"
+                  onClick={() => setSchemaTab(tabKey)}
+                  className={`whitespace-nowrap rounded-md px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                    schemaTab === tabKey
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleCopySchema()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+            >
+              {copiedSchema ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedSchema ? 'Copied' : 'Copy JSON'}</span>
+            </button>
+          </div>
+        </div>
+
+        <pre className="max-h-[340px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
+          {schemaJson}
+        </pre>
+      </section>
+    </div>
+  );
+}

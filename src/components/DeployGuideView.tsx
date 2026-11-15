@@ -52,9 +52,9 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
   }
 
   return (
-    <div className="mx-auto max-w-[1200px] space-y-6 px-6 py-6">
+    <div className="space-y-6">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="mb-3 flex items-center gap-2 text-slate-900 dark:text-slate-100">
             <ShieldAlert className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
             <h2 className="text-base font-semibold">
@@ -68,17 +68,18 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
             </li>
             <li>
               Open DevTools (<code className="font-mono text-xs">F12</code>) &rarr;{' '}
-              <strong>Storage</strong> &rarr; <strong>Cookies</strong>.
+              <strong>Network</strong> &rarr; copy the full <code className="font-mono text-xs">Cookie</code>{' '}
+              header from <code className="font-mono text-xs">otAQ7b</code>, or copy{' '}
+              <code className="font-mono text-xs">__Secure-1PSID</code> &amp;{' '}
+              <code className="font-mono text-xs">__Secure-1PSIDTS</code> from Storage.
             </li>
             <li>
-              Copy <code className="font-mono text-xs">__Secure-1PSID</code> and{' '}
-              <code className="font-mono text-xs">__Secure-1PSIDTS</code> and paste them into the{' '}
-              <strong>Cookie Admin</strong> tab—no redeploy needed when they rotate.
+              Paste them into the <strong>Cookie Admin</strong> tab—no redeploy needed when they rotate.
             </li>
           </ol>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]">
           <div className="mb-3 flex items-center gap-2 text-slate-900 dark:text-slate-100">
             <Server className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
             <h2 className="text-base font-semibold">
@@ -95,22 +96,21 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
             <p>
               <strong>Vercel Serverless:</strong> Enforces a 4.5 MB payload limit and wipes{' '}
               <code className="font-mono text-xs">/tmp</code> across cold starts (set{' '}
-              <code className="font-mono text-xs">GEMINI_SECURE_1PSID</code> /{' '}
-              <code className="font-mono text-xs">GEMINI_SECURE_1PSIDTS</code> env vars as a
-              fallback).
+              <code className="font-mono text-xs">GEMINI_COOKIES</code> or{' '}
+              <code className="font-mono text-xs">GEMINI_SECURE_1PSID</code> env vars as a fallback).
             </p>
           </div>
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
           <div>
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Standalone Python FastAPI + gemini-webapi Files
+              Standalone Python FastAPI + gemini-webapi Package
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Minimal hostable backend saved in your workspace root.
+              Supports all 4 API protocols (Multipart, OpenAI, Claude, Gemini Native).
             </p>
           </div>
           {currentFile && (
@@ -120,7 +120,7 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
               className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                 copiedPath === currentFile.path
                   ? 'bg-emerald-700 text-white'
-                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                  : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
               }`}
             >
               {copiedPath === currentFile.path ? (
@@ -161,7 +161,7 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
             </div>
             <div className="overflow-hidden p-4">
               {currentFile && (
-                <pre className="max-h-[520px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                <pre className="max-h-[520px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
                   {currentFile.content}
                 </pre>
               )}

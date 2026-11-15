@@ -292,12 +292,16 @@ async function persistRotatedIfNeeded(
 async function getAvailableModelsCached(): Promise<{
   models: PublicModelInfo[];
   liveDiscovered: boolean;
+  accountSlot: string;
+  defaultModel: string;
 }> {
   const active = await getActiveCookies();
   if (!active) {
     return {
       models: buildPublicModelList([]),
       liveDiscovered: false,
+      accountSlot: '',
+      defaultModel: 'gemini-auto',
     };
   }
 
@@ -306,7 +310,12 @@ async function getAvailableModelsCached(): Promise<{
     cachedModelsEntry.fingerprint === active.fingerprint &&
     Date.now() - cachedModelsEntry.fetchedAt < MODEL_CACHE_TTL_MS
   ) {
-    return { models: cachedModelsEntry.models, liveDiscovered: true };
+    return {
+      models: cachedModelsEntry.models,
+      liveDiscovered: true,
+      accountSlot: active.authUser || '',
+      defaultModel: 'gemini-auto',
+    };
   }
 
   try {
@@ -317,11 +326,18 @@ async function getAvailableModelsCached(): Promise<{
       fetchedAt: Date.now(),
       models: discovered.models,
     };
-    return { models: discovered.models, liveDiscovered: true };
+    return {
+      models: discovered.models,
+      liveDiscovered: true,
+      accountSlot: active.authUser || '',
+      defaultModel: 'gemini-auto',
+    };
   } catch {
     return {
       models: buildPublicModelList([]),
       liveDiscovered: false,
+      accountSlot: active.authUser || '',
+      defaultModel: 'gemini-auto',
     };
   }
 }
@@ -419,13 +435,27 @@ function requireApiOrAdminAuth(req: Request, res: Response, next: NextFunction):
     return;
   }
 
+  const googKeyHeader = req.headers['x-goog-api-key'];
+  const googKey = (Array.isArray(googKeyHeader) ? googKeyHeader[0] : googKeyHeader || '').trim();
+  if (googKey && verifyPassword(googKey)) {
+    next();
+    return;
+  }
+
+  const queryKey = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+  if (queryKey && verifyPassword(queryKey)) {
+    next();
+    return;
+  }
+
   if (verifySessionToken(extractAdminToken(req))) {
     next();
     return;
   }
 
   res.status(401).json({
-    detail: 'Unauthorized. Send Authorization: Bearer <APP_PASSWORD>, X-API-Key, or sign in.',
+    detail:
+      'Unauthorized. Send Authorization: Bearer <APP_PASSWORD>, X-API-Key, x-goog-api-key, ?key=, or sign in.',
   });
 }
 
@@ -488,6 +518,33 @@ async function resolveImageUrlToInput(
   throw new GeminiWebError('image_url must be a data: URL or http(s) URL.', 400, 'INVALID_IMAGE_URL');
 }
 
+async function stageBase64ImageToInput(
+  base64Data: string,
+  rawMimeType: string,
+  index: number,
+  tempDir: string,
+): Promise<UploadedImageInput> {
+  const normalized = (rawMimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const mime = normalized === 'image/jpg' ? 'image/jpeg' : normalized;
+  if (!ALLOWED_MIME_TYPES.has(mime)) {
+    throw new GeminiWebError(
+      `Unsupported image MIME type (${mime}). Allowed: JPEG, PNG, WEBP.`,
+      400,
+      'UNSUPPORTED_IMAGE',
+    );
+  }
+  const buffer = Buffer.from(base64Data, 'base64');
+  if (buffer.byteLength === 0) {
+    throw new GeminiWebError(`Empty base64 image payload at index ${index}.`, 400, 'INVALID_IMAGE');
+  }
+  if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
+    throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+  }
+  const filename = `inline_img_${index}${MIME_TO_EXT[mime]}`;
+  await fs.writeFile(path.join(tempDir, filename), buffer);
+  return { filename, mimeType: mime, buffer };
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -526,7 +583,7 @@ async function createServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Authorization, X-API-Key, X-Admin-Token, Content-Type',
+      'Authorization, X-API-Key, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, X-Admin-Token, Content-Type',
     );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -537,6 +594,9 @@ async function createServer() {
 
   app.use('/api', corsMiddleware);
   app.use('/v1', corsMiddleware);
+  app.use('/v1beta', corsMiddleware);
+  app.use('/claude', corsMiddleware);
+  app.use('/gemini', corsMiddleware);
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -1051,6 +1111,512 @@ async function createServer() {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   });
+
+  // Anthropic Claude compatible endpoints (/claude/v1/models, /v1/messages/count_tokens, /v1/messages)
+  const extractClaudePromptAndImages = async (
+    body: {
+      system?: string | Array<{ type?: string; text?: string }>;
+      messages?: Array<{
+        role?: string;
+        content?:
+          | string
+          | Array<{
+              type?: string;
+              text?: string;
+              source?: { type?: string; media_type?: string; data?: string; url?: string };
+              content?: string | Array<{ type?: string; text?: string }>;
+            }>;
+      }>;
+    },
+    tempDir?: string,
+  ): Promise<{ fullPrompt: string; stagedImages: UploadedImageInput[] }> => {
+    const segments: string[] = [];
+    const stagedImages: UploadedImageInput[] = [];
+    let imgCounter = 0;
+
+    if (typeof body.system === 'string' && body.system.trim()) {
+      segments.push(`SYSTEM: ${body.system.trim()}`);
+    } else if (Array.isArray(body.system)) {
+      const sysText = body.system
+        .filter((b) => b?.type === 'text' && typeof b.text === 'string' && b.text.trim())
+        .map((b) => b.text!.trim())
+        .join('\n');
+      if (sysText) segments.push(`SYSTEM: ${sysText}`);
+    }
+
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    for (const msg of messages) {
+      const role = (msg.role || 'user').toUpperCase();
+      if (typeof msg.content === 'string') {
+        if (msg.content.trim()) {
+          segments.push(
+            messages.length === 1 && !body.system && role === 'USER'
+              ? msg.content.trim()
+              : `${role}: ${msg.content.trim()}`,
+          );
+        }
+        continue;
+      }
+      if (Array.isArray(msg.content)) {
+        const textBits: string[] = [];
+        for (const block of msg.content) {
+          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+            textBits.push(block.text.trim());
+          } else if (block?.type === 'image' && block.source && tempDir) {
+            imgCounter += 1;
+            if (block.source.type === 'base64' && block.source.data) {
+              stagedImages.push(
+                await stageBase64ImageToInput(
+                  block.source.data,
+                  block.source.media_type || 'image/jpeg',
+                  imgCounter,
+                  tempDir,
+                ),
+              );
+            } else if (block.source.type === 'url' && block.source.url) {
+              stagedImages.push(await resolveImageUrlToInput(block.source.url, imgCounter, tempDir));
+            }
+          } else if (block?.type === 'tool_result') {
+            if (typeof block.content === 'string' && block.content.trim()) {
+              textBits.push(block.content.trim());
+            } else if (Array.isArray(block.content)) {
+              for (const sub of block.content) {
+                if (sub?.type === 'text' && sub.text?.trim()) textBits.push(sub.text.trim());
+              }
+            }
+          }
+        }
+        if (textBits.length > 0) {
+          const joined = textBits.join('\n');
+          segments.push(
+            messages.length === 1 && !body.system && role === 'USER' ? joined : `${role}: ${joined}`,
+          );
+        }
+      }
+    }
+
+    return { fullPrompt: segments.join('\n\n').trim(), stagedImages };
+  };
+
+  app.get('/claude/v1/models', requireApiOrAdminAuth, async (_req, res) => {
+    const { models } = await getAvailableModelsCached();
+    const createdAt = new Date().toISOString();
+    res.json({
+      data: models.map((m) => ({
+        id: m.id,
+        display_name: m.displayName,
+        created_at: createdAt,
+        type: 'model',
+      })),
+      has_more: false,
+      first_id: models[0]?.id || 'gemini-auto',
+      last_id: models[models.length - 1]?.id || 'gemini-auto',
+    });
+  });
+
+  app.post('/v1/messages/count_tokens', requireApiOrAdminAuth, async (req, res) => {
+    const body = (req.body || {}) as Parameters<typeof extractClaudePromptAndImages>[0];
+    const { fullPrompt } = await extractClaudePromptAndImages(body);
+    res.json({ input_tokens: estimateTokens(fullPrompt) });
+  });
+
+  app.post('/v1/messages', requireApiOrAdminAuth, async (req, res) => {
+    const body = (req.body || {}) as Parameters<typeof extractClaudePromptAndImages>[0] & {
+      model?: string;
+      max_tokens?: number;
+      stream?: boolean;
+      thinking?: { type?: string; budget_tokens?: number };
+    };
+
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0) {
+      res.status(400).json({
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'Field "messages" must be a non-empty array.' },
+      });
+      return;
+    }
+
+    const activeCookies = await getActiveCookies();
+    if (!activeCookies) {
+      res.status(503).json({
+        type: 'error',
+        error: {
+          type: 'api_error',
+          message: 'No Google session cookies configured in Cookie Admin.',
+        },
+      });
+      return;
+    }
+
+    const tempDir = path.join(os.tmpdir(), `gemini_gw_claude_${crypto.randomUUID()}`);
+    try {
+      await fs.mkdir(tempDir, { recursive: true });
+      const { fullPrompt, stagedImages } = await extractClaudePromptAndImages(body, tempDir);
+
+      if (!fullPrompt) {
+        res.status(400).json({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'Messages contain no text prompt.' },
+        });
+        return;
+      }
+
+      const totalBytes = stagedImages.reduce((s, img) => s + img.buffer.byteLength, 0);
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        res.status(413).json({
+          type: 'error',
+          error: { type: 'invalid_request_error', message: 'Total image payload exceeds 4.5 MB limit.' },
+        });
+        return;
+      }
+
+      const requestedModel = (body.model || 'gemini-auto').trim();
+      const thinkingType = (body.thinking?.type || '').toLowerCase();
+      const extendedThinking =
+        thinkingType === 'enabled' ||
+        thinkingType === 'adaptive' ||
+        requestedModel.toLowerCase().includes('thinking');
+
+      const result = await generateWithGeminiCookies({
+        credentials: toCookieInput(activeCookies),
+        prompt: fullPrompt,
+        files: stagedImages,
+        requestedModel,
+        extendedThinking,
+        maxRetries: 3,
+      });
+
+      await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
+
+      const messageId = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+      const inputTokens = estimateTokens(fullPrompt);
+      const outputTokens = estimateTokens(result.text);
+
+      if (body.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+
+        const writeEvent = (event: string, data: unknown) => {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        };
+
+        writeEvent('message_start', {
+          type: 'message_start',
+          message: {
+            id: messageId,
+            type: 'message',
+            role: 'assistant',
+            model: result.model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: inputTokens, output_tokens: 0 },
+          },
+        });
+        writeEvent('content_block_start', {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        });
+        writeEvent('content_block_delta', {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: result.text },
+        });
+        writeEvent('content_block_stop', {
+          type: 'content_block_stop',
+          index: 0,
+        });
+        writeEvent('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          usage: { output_tokens: outputTokens },
+        });
+        writeEvent('message_stop', { type: 'message_stop' });
+        res.end();
+        return;
+      }
+
+      res.json({
+        id: messageId,
+        type: 'message',
+        role: 'assistant',
+        model: result.model,
+        content: [{ type: 'text', text: result.text }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+        },
+      });
+    } catch (err) {
+      const status = err instanceof GeminiWebError ? err.statusCode : 500;
+      const msg = (err as Error).message || 'Claude message completion failed.';
+      res.status(status).json({
+        type: 'error',
+        error: {
+          type: err instanceof GeminiWebError ? err.code : 'api_error',
+          message: msg,
+        },
+      });
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  // Google Gemini Native compatible endpoints (/v1beta/models, :generateContent, :streamGenerateContent)
+  const handleGeminiListModels = async (_req: Request, res: Response) => {
+    const { models } = await getAvailableModelsCached();
+    res.json({
+      models: models.map((m) => ({
+        name: `models/${m.id}`,
+        version: '1.0',
+        displayName: m.displayName,
+        description: m.description,
+        inputTokenLimit: 1_000_000,
+        outputTokenLimit: 65_536,
+        supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+      })),
+    });
+  };
+
+  const handleGeminiGetModel = async (req: Request, res: Response) => {
+    const rawId = String(req.params.modelId || '').replace(/^models\//, '');
+    const { models } = await getAvailableModelsCached();
+    const match = models.find((m) => m.id === rawId);
+    if (!match) {
+      res.status(404).json({
+        error: { code: 404, message: `Model models/${rawId} not found.`, status: 'NOT_FOUND' },
+      });
+      return;
+    }
+    res.json({
+      name: `models/${match.id}`,
+      version: '1.0',
+      displayName: match.displayName,
+      description: match.description,
+      inputTokenLimit: 1_000_000,
+      outputTokenLimit: 65_536,
+      supportedGenerationMethods: ['generateContent', 'streamGenerateContent'],
+    });
+  };
+
+  const handleGeminiGenerateAction = async (req: Request, res: Response) => {
+    const modelAction = String(req.params.modelAction || '');
+    const colonIdx = modelAction.lastIndexOf(':');
+    if (colonIdx <= 0) {
+      res.status(400).json({
+        error: {
+          code: 400,
+          message: 'Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.',
+          status: 'INVALID_ARGUMENT',
+        },
+      });
+      return;
+    }
+
+    const requestedModel = modelAction.slice(0, colonIdx).trim() || 'gemini-auto';
+    const action = modelAction.slice(colonIdx + 1).trim();
+    if (action !== 'generateContent' && action !== 'streamGenerateContent') {
+      res.status(404).json({
+        error: { code: 404, message: `Unsupported action :${action}.`, status: 'NOT_FOUND' },
+      });
+      return;
+    }
+
+    const activeCookies = await getActiveCookies();
+    if (!activeCookies) {
+      res.status(503).json({
+        error: {
+          code: 503,
+          message: 'No Google session cookies configured in Cookie Admin.',
+          status: 'UNAVAILABLE',
+        },
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      systemInstruction?: { parts?: Array<{ text?: string }> };
+      system_instruction?: { parts?: Array<{ text?: string }> };
+      contents?: Array<{
+        role?: string;
+        parts?: Array<{
+          text?: string;
+          inlineData?: { mimeType?: string; data?: string };
+          inline_data?: { mime_type?: string; data?: string };
+          fileData?: { fileUri?: string };
+          file_data?: { file_uri?: string };
+        }>;
+      }>;
+      generationConfig?: {
+        responseMimeType?: string;
+        response_mime_type?: string;
+        responseSchema?: unknown;
+        response_schema?: unknown;
+        thinkingConfig?: { thinkingBudget?: number; thinkingLevel?: string };
+      };
+    };
+
+    const contents = Array.isArray(body.contents) ? body.contents : [];
+    if (contents.length === 0) {
+      res.status(400).json({
+        error: {
+          code: 400,
+          message: 'Field "contents" must be a non-empty array.',
+          status: 'INVALID_ARGUMENT',
+        },
+      });
+      return;
+    }
+
+    const tempDir = path.join(os.tmpdir(), `gemini_gw_native_${crypto.randomUUID()}`);
+    try {
+      await fs.mkdir(tempDir, { recursive: true });
+      const promptSegments: string[] = [];
+      const stagedImages: UploadedImageInput[] = [];
+      let imgCounter = 0;
+
+      const sysInst = body.systemInstruction || body.system_instruction;
+      if (sysInst?.parts?.length) {
+        const sysText = sysInst.parts
+          .map((p) => p?.text?.trim() || '')
+          .filter(Boolean)
+          .join('\n');
+        if (sysText) promptSegments.push(`SYSTEM: ${sysText}`);
+      }
+
+      for (const content of contents) {
+        const role = (content.role || 'user').toUpperCase();
+        const textBits: string[] = [];
+        for (const part of content.parts || []) {
+          if (typeof part?.text === 'string' && part.text.trim()) {
+            textBits.push(part.text.trim());
+          }
+          const inline = part?.inlineData || (part?.inline_data ? { mimeType: part.inline_data.mime_type, data: part.inline_data.data } : undefined);
+          if (inline?.data) {
+            imgCounter += 1;
+            stagedImages.push(
+              await stageBase64ImageToInput(
+                inline.data,
+                inline.mimeType || 'image/jpeg',
+                imgCounter,
+                tempDir,
+              ),
+            );
+          }
+          const fileUri = part?.fileData?.fileUri || part?.file_data?.file_uri;
+          if (fileUri && /^https?:\/\//i.test(fileUri)) {
+            imgCounter += 1;
+            stagedImages.push(await resolveImageUrlToInput(fileUri, imgCounter, tempDir));
+          }
+        }
+        if (textBits.length > 0) {
+          const joined = textBits.join('\n');
+          promptSegments.push(
+            contents.length === 1 && !sysInst && role === 'USER' ? joined : `${role}: ${joined}`,
+          );
+        }
+      }
+
+      const fullPrompt = promptSegments.join('\n\n').trim();
+      if (!fullPrompt) {
+        res.status(400).json({
+          error: {
+            code: 400,
+            message: 'Contents contain no text prompt.',
+            status: 'INVALID_ARGUMENT',
+          },
+        });
+        return;
+      }
+
+      const totalBytes = stagedImages.reduce((s, img) => s + img.buffer.byteLength, 0);
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        res.status(413).json({
+          error: {
+            code: 413,
+            message: 'Total image payload exceeds 4.5 MB limit.',
+            status: 'INVALID_ARGUMENT',
+          },
+        });
+        return;
+      }
+
+      const genConfig = body.generationConfig || {};
+      const responseMime = (genConfig.responseMimeType || genConfig.response_mime_type || '').toLowerCase();
+      const jsonMode = responseMime === 'application/json';
+      const jsonSchema = genConfig.responseSchema ?? genConfig.response_schema;
+      const extendedThinking =
+        Boolean(genConfig.thinkingConfig) || requestedModel.toLowerCase().includes('thinking');
+
+      const result = await generateWithGeminiCookies({
+        credentials: toCookieInput(activeCookies),
+        prompt: fullPrompt,
+        files: stagedImages,
+        requestedModel,
+        extendedThinking,
+        jsonMode,
+        jsonSchema,
+        maxRetries: 3,
+      });
+
+      await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
+
+      const promptTokens = estimateTokens(fullPrompt);
+      const outputTokens = estimateTokens(result.text);
+      const responsePayload = {
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ text: result.text }],
+            },
+            finishReason: 'STOP',
+            index: 0,
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: promptTokens,
+          candidatesTokenCount: outputTokens,
+          totalTokenCount: promptTokens + outputTokens,
+        },
+        modelVersion: result.model,
+      };
+
+      if (action === 'streamGenerateContent') {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+        res.write(`data: ${JSON.stringify(responsePayload)}\n\n`);
+        res.end();
+        return;
+      }
+
+      res.json(responsePayload);
+    } catch (err) {
+      const status = err instanceof GeminiWebError ? err.statusCode : 500;
+      const msg = (err as Error).message || 'Gemini generateContent failed.';
+      res.status(status).json({
+        error: {
+          code: status,
+          message: msg,
+          status: err instanceof GeminiWebError ? err.code : 'INTERNAL',
+        },
+      });
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  };
+
+  app.get('/v1beta/models', requireApiOrAdminAuth, handleGeminiListModels);
+  app.get('/gemini/v1beta/models', requireApiOrAdminAuth, handleGeminiListModels);
+  app.get('/v1beta/models/:modelId', requireApiOrAdminAuth, handleGeminiGetModel);
+  app.post('/v1beta/models/:modelAction', requireApiOrAdminAuth, handleGeminiGenerateAction);
+  app.post('/gemini/v1beta/models/:modelAction', requireApiOrAdminAuth, handleGeminiGenerateAction);
 
   app.use((err: Error & { code?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err?.code === 'LIMIT_FILE_SIZE') {

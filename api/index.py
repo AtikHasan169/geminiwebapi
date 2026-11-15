@@ -130,6 +130,31 @@ def _stage_image_url(url_str: str, index: int, temp_dir: Path) -> Path:
     )
 
 
+def _stage_base64_image(b64_data: str, raw_mime: str, index: int, temp_dir: Path) -> Path:
+    mime = (raw_mime or "image/jpeg").split(";")[0].strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported image type ({mime}). Allowed: JPEG, PNG, WEBP.",
+        )
+    raw = base64.b64decode(b64_data)
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Empty base64 image payload at index {index}.",
+        )
+    if len(raw) > MAX_SINGLE_FILE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"Image #{index} exceeds 4 MB limit.",
+        )
+    target = temp_dir / f"inline_img_{index}{MIME_TO_EXT[mime]}"
+    target.write_bytes(raw)
+    return target
+
+
 @app.get("/api/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -165,17 +190,25 @@ async def logout(request: Request, response: Response) -> dict[str, bool]:
 
 @app.get("/api/models")
 async def list_api_models() -> dict[str, object]:
+    status_info = get_cookie_status()
+    account_slot = str(status_info.get("authUser") or "")
     try:
         models, live = await discover_models()
-        return {"models": models, "liveDiscovered": live}
+        return {
+            "models": models,
+            "liveDiscovered": live,
+            "accountSlot": account_slot,
+            "defaultModel": "gemini-auto",
+        }
     except GenerationServiceError:
-        models, _ = await discover_models() if False else ([
-            {"id": "gemini-auto", "displayName": "Gemini Auto (Account Default)", "category": "auto", "supportsThinking": True},
-            {"id": "gemini-pro", "displayName": "Gemini Pro (Best Available Pro)", "category": "pro", "supportsThinking": True},
-            {"id": "gemini-flash", "displayName": "Gemini Flash (Fast)", "category": "flash", "supportsThinking": True},
-            {"id": "gemini-thinking", "displayName": "Gemini Thinking (Extended Reasoning)", "category": "thinking", "supportsThinking": True},
-        ], False)
-        return {"models": models, "liveDiscovered": False}
+        from api.gemini_service import _build_public_models_from_client
+
+        return {
+            "models": _build_public_models_from_client(None),
+            "liveDiscovered": False,
+            "accountSlot": account_slot,
+            "defaultModel": "gemini-auto",
+        }
 
 
 @app.get("/v1/models")
@@ -434,6 +467,345 @@ async def openai_chat_completions(
                 },
             }
         )
+    except GenerationServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _extract_claude_prompt_and_images(
+    body: dict[str, Any], temp_dir: Path | None
+) -> tuple[str, list[Path]]:
+    segments: list[str] = []
+    saved_paths: list[Path] = []
+    img_idx = 0
+
+    system_val = body.get("system")
+    if isinstance(system_val, str) and system_val.strip():
+        segments.append(f"SYSTEM: {system_val.strip()}")
+    elif isinstance(system_val, list):
+        sys_bits = [
+            str(b.get("text") or "").strip()
+            for b in system_val
+            if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip()
+        ]
+        if sys_bits:
+            segments.append("SYSTEM: " + "\n".join(sys_bits))
+
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").upper()
+        content = msg.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                segments.append(
+                    content.strip()
+                    if len(messages) == 1 and not system_val and role == "USER"
+                    else f"{role}: {content.strip()}"
+                )
+        elif isinstance(content, list):
+            text_bits: list[str] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                    text_bits.append(block["text"].strip())
+                elif btype == "image" and isinstance(block.get("source"), dict) and temp_dir is not None:
+                    src = block["source"]
+                    img_idx += 1
+                    if src.get("type") == "base64" and src.get("data"):
+                        saved_paths.append(
+                            _stage_base64_image(
+                                str(src["data"]),
+                                str(src.get("media_type") or "image/jpeg"),
+                                img_idx,
+                                temp_dir,
+                            )
+                        )
+                    elif src.get("type") == "url" and src.get("url"):
+                        saved_paths.append(_stage_image_url(str(src["url"]), img_idx, temp_dir))
+                elif btype == "tool_result":
+                    sub = block.get("content")
+                    if isinstance(sub, str) and sub.strip():
+                        text_bits.append(sub.strip())
+                    elif isinstance(sub, list):
+                        for item in sub:
+                            if isinstance(item, dict) and item.get("type") == "text" and str(item.get("text") or "").strip():
+                                text_bits.append(str(item["text"]).strip())
+            if text_bits:
+                joined = "\n".join(text_bits)
+                segments.append(
+                    joined if len(messages) == 1 and not system_val and role == "USER" else f"{role}: {joined}"
+                )
+
+    return "\n\n".join(segments).strip(), saved_paths
+
+
+@app.get("/claude/v1/models")
+async def list_claude_models(_: None = Depends(require_api_or_admin_auth)) -> dict[str, object]:
+    res = await list_api_models()
+    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return {
+        "data": [
+            {
+                "id": m["id"],
+                "display_name": m["displayName"],
+                "created_at": created_at,
+                "type": "model",
+            }
+            for m in models
+        ],
+        "has_more": False,
+        "first_id": models[0]["id"] if models else "gemini-auto",
+        "last_id": models[-1]["id"] if models else "gemini-auto",
+    }
+
+
+@app.post("/v1/messages/count_tokens")
+async def claude_count_tokens(
+    request: Request,
+    _: None = Depends(require_api_or_admin_auth),
+) -> dict[str, int]:
+    body = await request.json()
+    full_prompt, _ = _extract_claude_prompt_and_images(body if isinstance(body, dict) else {}, None)
+    return {"input_tokens": _estimate_tokens(full_prompt)}
+
+
+@app.post("/v1/messages")
+async def claude_messages(
+    request: Request,
+    _: None = Depends(require_api_or_admin_auth),
+):
+    body = await request.json()
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list) or not body["messages"]:
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "Field 'messages' must be a non-empty array."}},
+        )
+
+    temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_claude_{uuid.uuid4().hex}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        full_prompt, saved_paths = _extract_claude_prompt_and_images(body, temp_dir)
+        if not full_prompt:
+            return JSONResponse(
+                status_code=400,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": "Messages contain no text prompt."}},
+            )
+
+        total_bytes = sum(p.stat().st_size for p in saved_paths)
+        if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": "Total image payload exceeds 4.5 MB limit."}},
+            )
+
+        req_model = str(body.get("model") or "gemini-auto").strip()
+        thinking_obj = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
+        thinking_type = str(thinking_obj.get("type") or "").lower()
+        use_thinking = thinking_type in {"enabled", "adaptive"} or "thinking" in req_model.lower()
+
+        text, active_model = await run_stateless_generate(
+            prompt=full_prompt,
+            file_paths=saved_paths,
+            requested_model=req_model,
+            extended_thinking=use_thinking,
+        )
+
+        msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+        in_tok = _estimate_tokens(full_prompt)
+        out_tok = _estimate_tokens(text)
+
+        if body.get("stream"):
+            async def claude_stream():
+                def fmt(evt: str, data: dict[str, Any]) -> str:
+                    return f"event: {evt}\ndata: {json.dumps(data)}\n\n"
+
+                yield fmt(
+                    "message_start",
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": active_model,
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": in_tok, "output_tokens": 0},
+                        },
+                    },
+                )
+                yield fmt("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+                yield fmt("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+                yield fmt("content_block_stop", {"type": "content_block_stop", "index": 0})
+                yield fmt("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": out_tok}})
+                yield fmt("message_stop", {"type": "message_stop"})
+
+            return StreamingResponse(claude_stream(), media_type="text/event-stream")
+
+        return JSONResponse(
+            content={
+                "id": msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": active_model,
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+            }
+        )
+    except GenerationServiceError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"type": "error", "error": {"type": exc.code, "message": exc.message}},
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.get("/v1beta/models")
+@app.get("/gemini/v1beta/models")
+async def list_gemini_native_models(_: None = Depends(require_api_or_admin_auth)) -> dict[str, object]:
+    res = await list_api_models()
+    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    return {
+        "models": [
+            {
+                "name": f"models/{m['id']}",
+                "version": "1.0",
+                "displayName": m["displayName"],
+                "description": m.get("description", ""),
+                "inputTokenLimit": 1_000_000,
+                "outputTokenLimit": 65_536,
+                "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+            }
+            for m in models
+        ]
+    }
+
+
+@app.post("/v1beta/models/{model_action:path}")
+@app.post("/gemini/v1beta/models/{model_action:path}")
+async def gemini_native_generate(
+    model_action: str,
+    request: Request,
+    _: None = Depends(require_api_or_admin_auth),
+):
+    if ":" not in model_action:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.",
+        )
+    req_model, action = model_action.rsplit(":", 1)
+    req_model = req_model.strip() or "gemini-auto"
+    action = action.strip()
+    if action not in {"generateContent", "streamGenerateContent"}:
+        raise HTTPException(status_code=404, detail=f"Unsupported action :{action}.")
+
+    body = await request.json()
+    contents = body.get("contents") if isinstance(body, dict) and isinstance(body.get("contents"), list) else []
+    if not contents:
+        raise HTTPException(status_code=400, detail="Field 'contents' must be a non-empty array.")
+
+    temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_native_{uuid.uuid4().hex}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        segments: list[str] = []
+        saved_paths: list[Path] = []
+        img_idx = 0
+
+        sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+        if isinstance(sys_inst, dict) and isinstance(sys_inst.get("parts"), list):
+            sys_text = "\n".join(
+                str(p.get("text") or "").strip()
+                for p in sys_inst["parts"]
+                if isinstance(p, dict) and str(p.get("text") or "").strip()
+            )
+            if sys_text:
+                segments.append(f"SYSTEM: {sys_text}")
+
+        for c in contents:
+            if not isinstance(c, dict):
+                continue
+            role = str(c.get("role") or "user").upper()
+            text_bits: list[str] = []
+            for part in c.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                if isinstance(part.get("text"), str) and part["text"].strip():
+                    text_bits.append(part["text"].strip())
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict) and inline.get("data"):
+                    img_idx += 1
+                    mime = str(inline.get("mimeType") or inline.get("mime_type") or "image/jpeg")
+                    saved_paths.append(_stage_base64_image(str(inline["data"]), mime, img_idx, temp_dir))
+                file_data = part.get("fileData") or part.get("file_data")
+                if isinstance(file_data, dict):
+                    uri = str(file_data.get("fileUri") or file_data.get("file_uri") or "")
+                    if uri.startswith(("http://", "https://")):
+                        img_idx += 1
+                        saved_paths.append(_stage_image_url(uri, img_idx, temp_dir))
+            if text_bits:
+                joined = "\n".join(text_bits)
+                segments.append(
+                    joined if len(contents) == 1 and not sys_inst and role == "USER" else f"{role}: {joined}"
+                )
+
+        full_prompt = "\n\n".join(segments).strip()
+        if not full_prompt:
+            raise HTTPException(status_code=400, detail="Contents contain no text prompt.")
+
+        total_bytes = sum(p.stat().st_size for p in saved_paths)
+        if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Total image payload exceeds 4.5 MB limit.")
+
+        gen_cfg = body.get("generationConfig") if isinstance(body.get("generationConfig"), dict) else {}
+        resp_mime = str(gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or "").lower()
+        use_json = resp_mime == "application/json"
+        json_schema = gen_cfg.get("responseSchema") or gen_cfg.get("response_schema")
+        use_thinking = bool(gen_cfg.get("thinkingConfig")) or "thinking" in req_model.lower()
+
+        text, active_model = await run_stateless_generate(
+            prompt=full_prompt,
+            file_paths=saved_paths,
+            requested_model=req_model,
+            extended_thinking=use_thinking,
+            json_mode=use_json,
+            json_schema=json_schema,
+        )
+
+        in_tok = _estimate_tokens(full_prompt)
+        out_tok = _estimate_tokens(text)
+        payload = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": text}]},
+                    "finishReason": "STOP",
+                    "index": 0,
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": in_tok,
+                "candidatesTokenCount": out_tok,
+                "totalTokenCount": in_tok + out_tok,
+            },
+            "modelVersion": active_model,
+        }
+
+        if action == "streamGenerateContent":
+            async def gemini_sse():
+                yield f"data: {json.dumps(payload)}\n\n"
+
+            return StreamingResponse(gemini_sse(), media_type="text/event-stream")
+
+        return JSONResponse(content=payload)
     except GenerationServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:

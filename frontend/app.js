@@ -175,10 +175,10 @@ Rules:
     if (tab === "openai") {
       return `from openai import OpenAI\n\nclient = OpenAI(base_url="${openaiBase}", api_key="YOUR_APP_PASSWORD")\nresp = client.chat.completions.create(\n    model="gemini-auto",\n    messages=[{"role": "user", "content": "Return JSON with status=ok"}],\n    response_format={"type": "json_object"},\n)\nprint(resp.choices[0].message.content)`;
     }
-    if (tab === "curl-img") {
-      return `curl -X POST "${generateUrl}" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -F "prompt=Extract text from this photo" \\\n  -F "model=gemini-auto" \\\n  -F "files=@photo.jpg"`;
+    if (tab === "claude") {
+      return `import anthropic\n\nclient = anthropic.Anthropic(base_url="${origin}", api_key="YOUR_APP_PASSWORD")\nmsg = client.messages.create(\n    model="gemini-auto",\n    max_tokens=1024,\n    messages=[{"role": "user", "content": "Hello from Claude SDK!"}],\n)\nprint(msg.content[0].text)`;
     }
-    return `curl -X POST "${openaiBase}/chat/completions" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gemini-auto","messages":[{"role":"user","content":"Hello!"}]}'`;
+    return `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\\n  -H "x-goog-api-key: YOUR_APP_PASSWORD" \\\n  -H "Content-Type: application/json" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Hello Gemini Native!"}]}]}'`;
   }
 
   function setCookieMode(mode) {

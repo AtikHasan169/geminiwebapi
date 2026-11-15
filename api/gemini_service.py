@@ -80,6 +80,9 @@ def _classify_category(name: str) -> str:
     return "other"
 
 
+ALL_PROTOCOLS = ["multipart", "openai", "claude", "gemini"]
+
+
 def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[str, Any]]:
     seen: set[str] = {"gemini-auto"}
     result: list[dict[str, Any]] = [
@@ -88,6 +91,11 @@ def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[s
             "displayName": "Gemini Auto (Account Default)",
             "category": "auto",
             "supportsThinking": True,
+            "supportsVision": True,
+            "protocols": ALL_PROTOCOLS,
+            "isAvailable": True,
+            "isAlias": True,
+            "description": "Routes to your Google account default model tier automatically.",
         }
     ]
 
@@ -98,6 +106,7 @@ def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[s
                 continue
             model_name = str(getattr(model_obj, "model_name", "") or "").strip()
             display_name = str(getattr(model_obj, "display_name", "") or model_name).strip()
+            description = str(getattr(model_obj, "description", "") or "").strip()
             if not model_name or model_name.lower() in seen:
                 continue
             seen.add(model_name.lower())
@@ -107,13 +116,33 @@ def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[s
                     "displayName": display_name,
                     "category": _classify_category(f"{model_name} {display_name}"),
                     "supportsThinking": True,
+                    "supportsVision": True,
+                    "protocols": ALL_PROTOCOLS,
+                    "isAvailable": True,
+                    "isAlias": False,
+                    "description": description or f"Discovered live from Google account ({model_name}).",
                 }
             )
 
-    for alias_id, display, category in [
-        ("gemini-pro", "Gemini Pro (Best Available Pro)", "pro"),
-        ("gemini-flash", "Gemini Flash (Fast)", "flash"),
-        ("gemini-thinking", "Gemini Thinking (Extended Reasoning)", "thinking"),
+    for alias_id, display, category, desc in [
+        (
+            "gemini-pro",
+            "Gemini Pro (Best Available Pro)",
+            "pro",
+            "Selects the highest available Pro/Advanced tier on your account.",
+        ),
+        (
+            "gemini-flash",
+            "Gemini Flash (Fast)",
+            "flash",
+            "Selects the fastest available Flash tier on your account.",
+        ),
+        (
+            "gemini-thinking",
+            "Gemini Thinking (Extended Reasoning)",
+            "thinking",
+            "Enables extended reasoning mode on the best compatible model.",
+        ),
     ]:
         if alias_id not in seen:
             seen.add(alias_id)
@@ -123,6 +152,11 @@ def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[s
                     "displayName": display,
                     "category": category,
                     "supportsThinking": True,
+                    "supportsVision": True,
+                    "protocols": ALL_PROTOCOLS,
+                    "isAvailable": True,
+                    "isAlias": True,
+                    "description": desc,
                 }
             )
 
