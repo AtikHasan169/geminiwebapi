@@ -171,6 +171,7 @@ label,
 }
 
 input,
+select,
 textarea {
   width: 100%;
   padding: 0.55rem 0.75rem;
@@ -180,6 +181,33 @@ textarea {
   color: var(--text);
   font: inherit;
   font-size: 0.8125rem;
+}
+
+input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+}
+
+.model-box {
+  padding-bottom: 0.875rem;
+  margin-bottom: 0.875rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.check-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 0.625rem;
+}
+
+.check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 textarea {

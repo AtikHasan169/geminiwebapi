@@ -27,6 +27,29 @@
     <!-- Public Test Extraction View -->
     <main id="test-view" class="test-grid">
       <section class="card">
+        <div class="model-box">
+          <div class="card-header compact">
+            <label for="test-model">Gemini Version</label>
+            <button type="button" id="refresh-models-btn" class="btn-mini">Refresh</button>
+          </div>
+          <select id="test-model" class="mono">
+            <option value="gemini-auto">gemini-auto — Gemini Auto (Account Default)</option>
+            <option value="gemini-pro">gemini-pro — Gemini Pro</option>
+            <option value="gemini-flash">gemini-flash — Gemini Flash</option>
+            <option value="gemini-thinking">gemini-thinking — Gemini Thinking</option>
+          </select>
+          <div class="check-row">
+            <label class="check-inline">
+              <input id="test-thinking" type="checkbox" />
+              <span>Extended Thinking</span>
+            </label>
+            <label class="check-inline">
+              <input id="test-json-mode" type="checkbox" />
+              <span>Strict JSON Mode (Auto-Repair)</span>
+            </label>
+          </div>
+        </div>
+
         <div class="card-header">
           <label for="test-prompt">Extraction Prompt</label>
           <button type="button" id="reset-prompt-btn" class="btn-mini">Reset to Default</button>
@@ -63,7 +86,7 @@
         </div>
         <div id="test-error" class="alert-error hidden"></div>
         <pre id="test-output-pre" class="code-block output-pre hidden"></pre>
-        <div id="test-empty" class="empty-msg">Adjust the prompt, optionally attach images, and click Test Extraction.</div>
+        <div id="test-empty" class="empty-msg">Select a model version, adjust the prompt, optionally attach images, and click Test Extraction.</div>
       </section>
     </main>
 
@@ -85,22 +108,37 @@
           <div class="card-header">
             <div>
               <h2>Google Session Cookies</h2>
-              <p class="muted">Encrypted at rest on server disk and cached in memory. Raw secrets are never displayed after saving.</p>
+              <p class="muted">Live-validated against Gemini, encrypted on disk, and never exposed after saving.</p>
             </div>
             <span id="cookie-status-text" class="meta-text mono">Checking...</span>
           </div>
 
+          <div class="tab-group" style="margin-bottom: 1rem;">
+            <button type="button" id="mode-header-btn" class="tab-btn active">Full Cookie Header</button>
+            <button type="button" id="mode-pair-btn" class="tab-btn">1PSID / 1PSIDTS Pair</button>
+          </div>
+
           <form id="cookie-form" class="form-stack">
-            <div>
-              <label for="psid-input">__Secure-1PSID</label>
-              <input id="psid-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSID value" required />
+            <div id="header-fields">
+              <label for="cookie-header-input">Full Browser Cookie Header (otAQ7b Cookie header)</label>
+              <textarea id="cookie-header-input" rows="4" class="mono" placeholder="Paste complete Cookie header: __Secure-1PSID=...; __Secure-1PSIDTS=...; NID=..."></textarea>
+            </div>
+            <div id="pair-fields" class="form-stack hidden">
+              <div>
+                <label for="psid-input">__Secure-1PSID</label>
+                <input id="psid-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSID value" />
+              </div>
+              <div>
+                <label for="psidts-input">__Secure-1PSIDTS</label>
+                <input id="psidts-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSIDTS value" />
+              </div>
             </div>
             <div>
-              <label for="psidts-input">__Secure-1PSIDTS</label>
-              <input id="psidts-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSIDTS value" required />
+              <label for="auth-user-input">Google Account Slot (Optional, e.g. 2 for /u/2/app)</label>
+              <input id="auth-user-input" type="text" inputmode="numeric" class="mono" placeholder="Blank for default account" />
             </div>
             <div id="cookie-feedback" class="hidden"></div>
-            <button type="submit" id="save-cookies-btn" class="btn-primary">Save &amp; Initialize Cookies</button>
+            <button type="submit" id="save-cookies-btn" class="btn-primary">Save &amp; Validate Cookies</button>
           </form>
         </section>
 
@@ -108,12 +146,13 @@
           <div class="card-header">
             <div>
               <h2>External Script Usage</h2>
-              <p class="muted">Send multipart/form-data to <code class="mono">/api/generate</code> with <code class="mono">Authorization: Bearer &lt;APP_PASSWORD&gt;</code>.</p>
+              <p class="muted">Supports <code class="mono">/api/generate</code> and OpenAI <code class="mono">/v1/chat/completions</code> with <code class="mono">Authorization: Bearer &lt;APP_PASSWORD&gt;</code>.</p>
             </div>
             <div class="tab-group">
-              <button type="button" data-tab="python" class="tab-btn active">Python</button>
+              <button type="button" data-tab="python" class="tab-btn active">Python Multipart</button>
+              <button type="button" data-tab="openai" class="tab-btn">OpenAI SDK</button>
               <button type="button" data-tab="curl-img" class="tab-btn">cURL + Image</button>
-              <button type="button" data-tab="curl-txt" class="tab-btn">cURL Text</button>
+              <button type="button" data-tab="curl-oai" class="tab-btn">cURL OpenAI</button>
             </div>
           </div>
 

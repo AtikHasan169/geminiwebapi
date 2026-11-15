@@ -1,39 +1,56 @@
-# Gemini Gateway · Minimal Stateless Backend & Cookie Admin
+# Gemini Gateway · Stateless Multi-Model Backend & Cookie Admin
 
-A lightweight, hostable multimodal backend that lets your external scripts call Gemini with a text `prompt` plus zero or more uploaded images (`POST /api/generate`). The only web UI is a password-protected **Cookie Admin** page where you enter or rotate your Google session cookies (`__Secure-1PSID` and `__Secure-1PSIDTS`) without redeploying.
-
----
-
-## Architecture
-
-- **Web Interface (Cookie Admin Only)**: Protected by `APP_PASSWORD` (signed HTTP-only `SameSite=Strict` session cookie). Lets you enter, update, or clear `__Secure-1PSID` and `__Secure-1PSIDTS`, view masked configuration status, and copy ready-to-use `curl` / Python `requests` snippets.
-- **Encrypted Cookie Store**: Submitted cookies are held in memory and persisted to an encrypted file on disk (`COOKIE_STORE_PATH`, default `/tmp/gemini_cookie_store.enc`), falling back to `GEMINI_SECURE_1PSID` / `GEMINI_SECURE_1PSIDTS` env vars if unset. Raw cookies are never returned to the browser or logged.
-- **External Script Endpoint (`POST /api/generate`)**:
-  - Auth: `Authorization: Bearer <APP_PASSWORD>` or `X-API-Key: <APP_PASSWORD>` (plus admin session cookie).
-  - Body: `multipart/form-data` with `prompt` (required), `files` or `images` (0 or more JPEG/PNG/WEBP images), and optional `model` (defaults to `pro` on Python `gemini-webapi`, no silent downgrade to Flash).
-  - Statelessness: Ephemeral `/tmp` image files are deleted in `finally:`, `temporary=True` is passed when supported, and `await client.delete_chat(response.cid)` is called in `finally:` so no chat history remains.
-  - Response: `{ "success": true, "model": "...", "text": "..." }`.
+A lightweight, hostable multimodal backend that turns your Google Gemini web session cookies into both a simple multipart extraction endpoint (`POST /api/generate`) and an OpenAI-compatible API (`POST /v1/chat/completions`, `GET /v1/models`) — with **single-request execution + immediate chat deletion**.
 
 ---
 
-## Example External Script Call (Python)
+## Features
 
+- **Public Test Extraction UI**: Choose from live discovered account models (`gemini-auto`, `Pro`, `Flash`, `Thinking`, plus account-specific versions), toggle **Extended Thinking** or **Strict JSON Mode**, edit or **Reset to Default** the prompt, attach/paste images, and inspect cleaned output.
+- **Password-Protected Cookie Admin (`APP_PASSWORD`)**:
+  - Paste either a **Full Browser Cookie Header** (e.g., copied from `otAQ7b` in DevTools) or the **`__Secure-1PSID` + `__Secure-1PSIDTS` pair**, plus an optional Google account slot (`/u/<N>/`).
+  - Validates cookies live against Gemini on save, encrypts them at rest on server disk (`COOKIE_STORE_PATH`), and persists rotated cookies automatically. Raw cookies are never returned to the browser.
+- **Hardened Stateless Execution**:
+  - Automatic `RotateCookies` refresh, configurable retries (`GEMINI_MAX_RETRIES=3`), web citation artifact cleanup (`[cite: N]`, `[cite_start]`, `?code_reference`), and best-effort JSON repair when JSON mode is requested.
+  - Ephemeral `/tmp` image files are wiped in `finally:`, `temporary=True` is sent, and the Gemini chat (`cid`) is deleted immediately after every request.
+
+---
+
+## API Endpoints (Bearer `<APP_PASSWORD>` or `X-API-Key`)
+
+- `GET /api/models` — Live model list discovered from the active Google account (`gemini-auto`, `gemini-pro`, `gemini-flash`, `gemini-thinking`, etc.).
+- `GET /v1/models` — OpenAI-compatible models list.
+- `POST /api/generate` — Multipart form (`prompt`, optional `files`/`images`, `model`, `thinking`, `json_mode`) returning `{ "success": true, "model": "...", "text": "..." }`.
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions supporting text, `image_url` (`data:` base64 and `http(s):` URLs), `response_format`, `reasoning_effort`, and `stream: true | false`.
+
+---
+
+## Example External Script Calls
+
+### Multipart (`POST /api/generate`)
 ```python
 import requests
 
-url = "https://your-hosted-backend.example.com/api/generate"
-headers = {"Authorization": "Bearer YOUR_APP_PASSWORD"}
-data = {"prompt": "Extract the fields into JSON", "model": "pro"}
-files = [("files", ("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"))]
-
-resp = requests.post(url, headers=headers, data=data, files=files, timeout=90)
+resp = requests.post(
+    "https://your-host.example.com/api/generate",
+    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
+    data={"prompt": "Extract fields into JSON", "model": "gemini-auto", "json_mode": "true"},
+    files=[("files", ("photo.jpg", open("photo.jpg", "rb"), "image/jpeg"))],
+    timeout=90,
+)
 resp.raise_for_status()
 print(resp.json()["text"])
 ```
 
----
+### OpenAI SDK (`POST /v1/chat/completions`)
+```python
+from openai import OpenAI
 
-## Hosting Notes (Docker / Render / Railway / VPS vs. Vercel)
-
-- **Persistent Container (`Dockerfile`)**: Recommended. Keeps `GEMINI_AUTO_REFRESH=true` running in the background and preserves `COOKIE_STORE_PATH` across requests (mount a volume such as `/data/gemini_cookie_store.enc` if you want cookies to survive container redeploys).
-- **Vercel Serverless (`vercel.json`)**: Enforces a 4.5 MB request body limit and freezes/wipes `/tmp` across cold starts (`GEMINI_AUTO_REFRESH=false` automatically when `VERCEL` is set). Compress images before uploading and set `GEMINI_SECURE_1PSID` / `GEMINI_SECURE_1PSIDTS` in env vars if cold starts occur frequently.
+client = OpenAI(base_url="https://your-host.example.com/v1", api_key="YOUR_APP_PASSWORD")
+resp = client.chat.completions.create(
+    model="gemini-auto",
+    messages=[{"role": "user", "content": "Return JSON with ok=true"}],
+    response_format={"type": "json_object"},
+)
+print(resp.choices[0].message.content)
+```

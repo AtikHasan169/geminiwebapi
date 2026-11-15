@@ -23,16 +23,31 @@ export class GeminiWebError extends Error {
   }
 }
 
+export interface CookieCredentialsInput {
+  cookieHeader?: string;
+  psid?: string;
+  psidts?: string;
+  authUser?: string;
+}
+
 export interface UploadedImageInput {
   filename: string;
   mimeType: string;
   buffer: Buffer;
 }
 
-interface DiscoveredModel {
+export interface PublicModelInfo {
+  id: string;
+  displayName: string;
+  category: 'auto' | 'pro' | 'flash' | 'thinking' | 'other';
+  supportsThinking: boolean;
+}
+
+export interface DiscoveredModel {
   modelId: string;
   modelName: string;
   displayName: string;
+  description: string;
   capacity: number;
   capacityField: number;
   modelNumber: number;
@@ -47,6 +62,7 @@ interface GeminiSessionContext {
   sessionId: string | null;
   language: string;
   pushId: string;
+  authUser: string;
   clientSessionId: string;
   reqId: number;
 }
@@ -55,6 +71,38 @@ interface HttpResponseData {
   statusCode: number;
   headers: http.IncomingHttpHeaders;
   body: string;
+}
+
+export function parseCookieHeaderString(rawHeader: string): Map<string, string> {
+  const jar = new Map<string, string>();
+  const cleaned = rawHeader.replace(/^cookie:\s*/i, '').trim();
+  for (const segment of cleaned.split(';')) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const name = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1).trim();
+    if (name && value) {
+      jar.set(name, value);
+    }
+  }
+  return jar;
+}
+
+export function sanitizeAuthUser(authUser?: string | null): string {
+  const trimmed = (authUser || '').trim();
+  if (!trimmed) return '';
+  return /^\d+$/.test(trimmed) ? trimmed : '';
+}
+
+function getAccountPathPrefix(authUser: string): string {
+  return authUser ? `/u/${authUser}` : '';
+}
+
+function buildGeminiUrl(pathSuffix: string, authUser: string): string {
+  const prefix = getAccountPathPrefix(authUser);
+  return `https://gemini.google.com${prefix}${pathSuffix}`;
 }
 
 function formatCookieHeader(jar: Map<string, string>): string {
@@ -78,6 +126,13 @@ function mergeSetCookies(jar: Map<string, string>, setCookieHeader: string | str
       jar.set(name, value);
     }
   }
+}
+
+function buildCookieJarFromInput(input: CookieCredentialsInput): Map<string, string> {
+  const jar = input.cookieHeader ? parseCookieHeaderString(input.cookieHeader) : new Map<string, string>();
+  if (input.psid?.trim()) jar.set('__Secure-1PSID', input.psid.trim());
+  if (input.psidts?.trim()) jar.set('__Secure-1PSIDTS', input.psidts.trim());
+  return jar;
 }
 
 function httpsRequestRaw(
@@ -130,11 +185,7 @@ function httpsRequestRaw(
 
           const statusCode = res.statusCode ?? 0;
           const location = res.headers.location;
-          if (
-            location &&
-            [301, 302, 303, 307, 308].includes(statusCode) &&
-            redirectsLeft > 0
-          ) {
+          if (location && [301, 302, 303, 307, 308].includes(statusCode) && redirectsLeft > 0) {
             res.resume();
             const nextUrl = new URL(location, parsed).toString();
             execOnce(nextUrl, redirectsLeft - 1).then(resolve, reject);
@@ -194,7 +245,7 @@ function parseStreamingFrames(rawText: string): unknown[] {
       break;
     }
 
-    // JavaScript strings are already indexed by UTF-16 code units, matching Google's length markers.
+    // JavaScript strings use UTF-16 code units, matching Google's frame length markers.
     const chunk = buf.slice(payloadStart, payloadStart + unitLen).trim();
     pos = payloadStart + unitLen;
     if (!chunk) continue;
@@ -207,7 +258,7 @@ function parseStreamingFrames(rawText: string): unknown[] {
         frames.push(parsed);
       }
     } catch {
-      // Ignore malformed trailing/incomplete chunk
+      // Ignore incomplete/malformed chunk
     }
   }
 
@@ -249,12 +300,16 @@ function computeCapacity(tierFlags: unknown[], capabilityFlags: unknown[]): [num
   return [1, 12];
 }
 
-function buildModelHeader(model: DiscoveredModel, clientSessionId: string): Record<string, string> {
+function buildModelHeader(
+  model: DiscoveredModel,
+  clientSessionId: string,
+  extendedThinking: boolean,
+): Record<string, string> {
   const tail = model.capacityField === 13 ? `null,${model.capacity}` : `${model.capacity}`;
   const headerArr = JSON.parse(
     `[1,null,null,null,${JSON.stringify(model.modelId)},null,null,0,[4,5,6,8],null,null,${tail},null,null,${model.modelNumber}]`,
   ) as unknown[];
-  headerArr.push(1, clientSessionId);
+  headerArr.push(extendedThinking ? 2 : 1, clientSessionId);
   return {
     [MODEL_HEADER_KEY]: JSON.stringify(headerArr),
     'x-goog-ext-73010989-jspb': '[0]',
@@ -294,6 +349,7 @@ function parseModelsFromBatchExec(rawText: string): {
       const modelId = item[0];
       const categoryName = String(item[1] || item[10] || '').trim();
       const displayName = String(item[11] || item[19] || item[1] || '').trim();
+      const description = String(item[12] || item[2] || '').trim();
       const modelNumber =
         typeof item[17] === 'number'
           ? item[17]
@@ -302,12 +358,12 @@ function parseModelsFromBatchExec(rawText: string): {
             : 1;
 
       const aliases = new Set<string>([modelId.toLowerCase()]);
-      const verMatch = /(\d+)(?:\.\d+)?/.exec(displayName);
+      const verMatch = /\b(\d+)(?:\.\d+)?\b/.exec(displayName);
       const majorVer = verMatch?.[1] || null;
       let primaryName = `gemini-${modelId}`;
 
       if (categoryName) {
-        const slug = categoryName.toLowerCase().replace(/\s+/g, '-');
+        const slug = categoryName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
         aliases.add(categoryName.toLowerCase());
         aliases.add(slug);
         aliases.add(`gemini-${slug}`);
@@ -315,7 +371,7 @@ function parseModelsFromBatchExec(rawText: string): {
         primaryName = `gemini-${slug}`;
       }
       if (displayName) {
-        const dSlug = displayName.toLowerCase().replace(/\s+/g, '-');
+        const dSlug = displayName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
         aliases.add(displayName.toLowerCase());
         aliases.add(dSlug);
         aliases.add(`gemini-${dSlug}`);
@@ -327,6 +383,7 @@ function parseModelsFromBatchExec(rawText: string): {
         modelId,
         modelName: primaryName,
         displayName: displayName || categoryName || modelId,
+        description,
         capacity,
         capacityField,
         modelNumber,
@@ -340,39 +397,179 @@ function parseModelsFromBatchExec(rawText: string): {
   return { statusCode: null, models: [] };
 }
 
+export function classifyModelCategory(name: string): PublicModelInfo['category'] {
+  const lower = name.toLowerCase();
+  if (lower.includes('auto')) return 'auto';
+  if (lower.includes('thinking')) return 'thinking';
+  if (lower.includes('flash')) return 'flash';
+  if (lower.includes('pro') || lower.includes('advanced')) return 'pro';
+  return 'other';
+}
+
+export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModelInfo[] {
+  const seen = new Set<string>();
+  const list: PublicModelInfo[] = [
+    {
+      id: 'gemini-auto',
+      displayName: 'Gemini Auto (Account Default)',
+      category: 'auto',
+      supportsThinking: true,
+    },
+  ];
+  seen.add('gemini-auto');
+
+  for (const m of discovered) {
+    if (!m.isAvailable) continue;
+    const key = m.modelName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({
+      id: m.modelName,
+      displayName: m.displayName || m.modelName,
+      category: classifyModelCategory(`${m.modelName} ${m.displayName}`),
+      supportsThinking: true,
+    });
+  }
+
+  for (const alias of [
+    { id: 'gemini-pro', displayName: 'Gemini Pro (Best Available Pro)', category: 'pro' as const },
+    { id: 'gemini-flash', displayName: 'Gemini Flash (Fast)', category: 'flash' as const },
+    { id: 'gemini-thinking', displayName: 'Gemini Thinking (Extended Reasoning)', category: 'thinking' as const },
+  ]) {
+    if (!seen.has(alias.id)) {
+      seen.add(alias.id);
+      list.push({ ...alias, supportsThinking: true });
+    }
+  }
+
+  return list;
+}
+
 function selectTargetModel(
   models: DiscoveredModel[],
   requestedModel: string,
-): { selected: DiscoveredModel | null; label: string } {
-  const req = (requestedModel || 'pro').trim().toLowerCase();
-  if (!models.length) {
-    return { selected: null, label: req === 'pro' || req === 'default' || !req ? 'gemini-pro' : req };
+  requestedThinking: boolean,
+): { selected: DiscoveredModel | null; label: string; extendedThinking: boolean } {
+  const reqRaw = (requestedModel || 'gemini-auto').trim().toLowerCase();
+  let extendedThinking = requestedThinking || reqRaw.includes('thinking');
+
+  if (reqRaw === 'gemini-auto' || reqRaw === 'auto' || reqRaw === 'default' || !reqRaw) {
+    return {
+      selected: models.find((m) => m.isAvailable) || null,
+      label: models[0]?.modelName || 'gemini-auto',
+      extendedThinking,
+    };
   }
 
-  if (req === 'pro' || req === 'default' || !req) {
+  if (reqRaw === 'gemini-thinking' || reqRaw === 'thinking') {
+    extendedThinking = true;
+    const thinkingMatch = models.find((m) =>
+      `${m.modelName} ${m.displayName}`.toLowerCase().includes('thinking'),
+    );
+    if (thinkingMatch) {
+      return { selected: thinkingMatch, label: thinkingMatch.modelName, extendedThinking: true };
+    }
+    const proFallback = models.find((m) =>
+      `${m.modelName} ${m.displayName}`.toLowerCase().includes('pro'),
+    );
+    return {
+      selected: proFallback || models[0] || null,
+      label: proFallback?.modelName || 'gemini-thinking',
+      extendedThinking: true,
+    };
+  }
+
+  if (reqRaw === 'pro' || reqRaw === 'gemini-pro' || reqRaw === 'gemini-advanced') {
     const proModels = models
       .filter((m) => {
         const hay = `${m.modelName} ${m.displayName}`.toLowerCase();
-        return hay.includes('pro') && !hay.includes('flash');
+        return (hay.includes('pro') || hay.includes('advanced')) && !hay.includes('flash');
       })
       .sort((a, b) => b.displayName.localeCompare(a.displayName));
     if (proModels.length > 0) {
-      return { selected: proModels[0], label: proModels[0].modelName };
+      return { selected: proModels[0], label: proModels[0].modelName, extendedThinking };
     }
-    return { selected: models[0], label: models[0].modelName };
+    if (models.length > 0) {
+      return { selected: models[0], label: models[0].modelName, extendedThinking };
+    }
+    return { selected: null, label: 'gemini-pro', extendedThinking };
   }
 
+  if (reqRaw === 'flash' || reqRaw === 'gemini-flash') {
+    const flashModels = models
+      .filter((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('flash'))
+      .sort((a, b) => b.displayName.localeCompare(a.displayName));
+    if (flashModels.length > 0) {
+      return { selected: flashModels[0], label: flashModels[0].modelName, extendedThinking };
+    }
+    return { selected: models[0] || null, label: models[0]?.modelName || 'gemini-flash', extendedThinking };
+  }
+
+  const normalized = reqRaw.replace(/-thinking$/, '');
   const exact = models.find(
-    (m) => m.modelName.toLowerCase() === req || m.aliases.includes(req),
+    (m) =>
+      m.modelName.toLowerCase() === reqRaw ||
+      m.modelName.toLowerCase() === normalized ||
+      m.aliases.includes(reqRaw) ||
+      m.aliases.includes(normalized),
   );
-  if (exact) return { selected: exact, label: exact.modelName };
+  if (exact) return { selected: exact, label: exact.modelName, extendedThinking };
 
   const partial = models.find((m) =>
-    `${m.modelName} ${m.displayName}`.toLowerCase().includes(req),
+    `${m.modelName} ${m.displayName}`.toLowerCase().includes(normalized),
   );
-  if (partial) return { selected: partial, label: partial.modelName };
+  if (partial) return { selected: partial, label: partial.modelName, extendedThinking };
 
-  return { selected: null, label: req };
+  return { selected: models[0] || null, label: reqRaw, extendedThinking };
+}
+
+/** Clean Google web UI citation artifacts & code-fence suffixes (`ntthanh2603` style). */
+export function cleanGeminiResponseText(raw: string): string {
+  if (!raw) return '';
+  let text = raw;
+  // Strip googleusercontent placeholder artifact links
+  text = text.replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '');
+  // Strip [cite_start] and [cite: 1] / [cite: 1, 2, 3] markers
+  text = text.replace(/\[cite_start\]\s*/g, '');
+  text = text.replace(/\s*\[cite:\s*[\d,\s]+\]/gi, '');
+  // Strip code-fence metadata suffixes like ```python?code_reference or ```json?code_stdout
+  text = text.replace(/(```[a-zA-Z0-9_+-]*)\?[a-zA-Z0-9_=-]+/g, '$1');
+  return text.trim();
+}
+
+export function stripMarkdownCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const match = /^```(?:[a-zA-Z0-9_+-]+)?\s*\n([\s\S]*?)\n?```$/i.exec(trimmed);
+  return match ? match[1].trim() : trimmed;
+}
+
+export function extractValidJsonString(text: string): string | null {
+  const candidates: string[] = [];
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  candidates.push(trimmed);
+  const unfenced = stripMarkdownCodeFence(trimmed);
+  if (unfenced !== trimmed) candidates.push(unfenced);
+
+  // Extract first balanced top-level JSON object or array
+  for (const opener of ['{', '[']) {
+    const closer = opener === '{' ? '}' : ']';
+    const start = unfenced.indexOf(opener);
+    const end = unfenced.lastIndexOf(closer);
+    if (start !== -1 && end > start) {
+      candidates.push(unfenced.slice(start, end + 1));
+    }
+  }
+
+  for (const candidate of candidates) {
+    try {
+      JSON.parse(candidate);
+      return candidate;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
 }
 
 async function batchExecute(
@@ -383,12 +580,12 @@ async function batchExecute(
   const reqid = ctx.reqId;
   ctx.reqId += 100_000;
 
-  const url = new URL('https://gemini.google.com/_/BardChatUi/data/batchexecute');
+  const url = new URL(buildGeminiUrl('/_/BardChatUi/data/batchexecute', ctx.authUser));
   url.searchParams.set('rpcids', rpcid);
   url.searchParams.set('hl', ctx.language);
   url.searchParams.set('_reqid', String(reqid));
   url.searchParams.set('rt', 'c');
-  url.searchParams.set('source-path', '/app');
+  url.searchParams.set('source-path', `${getAccountPathPrefix(ctx.authUser)}/app`);
   if (ctx.buildLabel) url.searchParams.set('bl', ctx.buildLabel);
   if (ctx.sessionId) url.searchParams.set('f.sid', ctx.sessionId);
 
@@ -433,16 +630,23 @@ async function batchExecute(
   });
 }
 
-async function initSessionFromCookies(
-  psid: string,
-  psidts: string,
+async function initSessionFromCredentials(
+  input: CookieCredentialsInput,
 ): Promise<GeminiSessionContext> {
-  const jar = new Map<string, string>();
-  jar.set('__Secure-1PSID', psid.trim());
-  jar.set('__Secure-1PSIDTS', psidts.trim());
+  const jar = buildCookieJarFromInput(input);
+  const authUser = sanitizeAuthUser(input.authUser);
 
+  if (!jar.get('__Secure-1PSID')) {
+    throw new GeminiWebError(
+      'Missing __Secure-1PSID in provided Google cookies.',
+      400,
+      'COOKIES_INVALID',
+    );
+  }
+
+  const appUrl = buildGeminiUrl('/app', authUser);
   const tryInit = async () =>
-    httpsRequestRaw('https://gemini.google.com/app', {
+    httpsRequestRaw(appUrl, {
       method: 'GET',
       jar,
       timeoutMs: 25_000,
@@ -451,7 +655,7 @@ async function initSessionFromCookies(
   let res = await tryInit();
   if (res.statusCode === 429) {
     throw new GeminiWebError(
-      'Google temporarily rate-limited or blocked requests from this server IP (HTTP 429).',
+      'Google temporarily rate-limited requests from this server IP (HTTP 429).',
       429,
       'RATE_LIMITED',
     );
@@ -459,7 +663,6 @@ async function initSessionFromCookies(
 
   let accessToken = extractRegexGroup(res.body, /"SNlM0e":\s*"(.*?)"/);
   if (!accessToken) {
-    // Try rotating __Secure-1PSIDTS via accounts.google.com/RotateCookies
     await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
       method: 'POST',
       jar,
@@ -471,7 +674,6 @@ async function initSessionFromCookies(
       timeoutMs: 15_000,
     }).catch(() => {});
 
-    // Preflight google.com to pick up consent/NID cookies just like gemini-webapi does
     await httpsRequestRaw('https://www.google.com', {
       method: 'GET',
       jar,
@@ -484,7 +686,7 @@ async function initSessionFromCookies(
 
   if (!accessToken) {
     throw new GeminiWebError(
-      'Google session cookies are expired or invalid (SNlM0e token missing). Open Cookie Admin and save fresh __Secure-1PSID and __Secure-1PSIDTS cookies.',
+      'Google session cookies are expired or invalid (SNlM0e token missing). Open Cookie Admin and paste fresh cookies (full Cookie header or 1PSID/1PSIDTS pair).',
       401,
       'AUTH_ERROR',
     );
@@ -497,8 +699,63 @@ async function initSessionFromCookies(
     sessionId: extractRegexGroup(res.body, /"FdrFJe":\s*"(.*?)"/),
     language: extractRegexGroup(res.body, /"TuX5cc":\s*"(.*?)"/) || DEFAULT_LANGUAGE,
     pushId: extractRegexGroup(res.body, /"qKIAYe":\s*"(.*?)"/) || DEFAULT_PUSH_ID,
+    authUser,
     clientSessionId: crypto.randomUUID().toUpperCase(),
     reqId: 10_000 + Math.floor(Math.random() * 89_999),
+  };
+}
+
+function getRotatedCredentials(
+  ctx: GeminiSessionContext,
+  input: CookieCredentialsInput,
+): { psid: string; psidts: string; cookieHeader: string } | undefined {
+  const nextPsid = ctx.cookies.get('__Secure-1PSID') || input.psid || '';
+  const nextPsidts = ctx.cookies.get('__Secure-1PSIDTS') || input.psidts || '';
+  const nextHeader = formatCookieHeader(ctx.cookies);
+  if (
+    (nextPsid && nextPsid !== (input.psid || '')) ||
+    (nextPsidts && nextPsidts !== (input.psidts || ''))
+  ) {
+    return { psid: nextPsid, psidts: nextPsidts, cookieHeader: nextHeader };
+  }
+  return undefined;
+}
+
+export async function discoverGeminiAccountModels(input: CookieCredentialsInput): Promise<{
+  models: PublicModelInfo[];
+  rawModels: DiscoveredModel[];
+  rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
+}> {
+  const ctx = await initSessionFromCredentials(input);
+  const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
+  const { statusCode: accountStatus, models } = parseModelsFromBatchExec(statusRes.body);
+
+  if (accountStatus === 1016) {
+    throw new GeminiWebError(
+      'Google session cookies are unauthenticated or expired (1016). Please paste fresh cookies in Cookie Admin.',
+      401,
+      'AUTH_ERROR',
+    );
+  }
+  if (accountStatus === 1060) {
+    throw new GeminiWebError(
+      'Gemini web access is not supported in this server region (1060).',
+      403,
+      'LOCATION_REJECTED',
+    );
+  }
+  if (accountStatus !== null && accountStatus !== 1000) {
+    throw new GeminiWebError(
+      `Google account rejected Gemini web access (status ${accountStatus}).`,
+      403,
+      'ACCOUNT_RESTRICTED',
+    );
+  }
+
+  return {
+    models: buildPublicModelList(models),
+    rawModels: models,
+    rotatedCookies: getRotatedCredentials(ctx, input),
   };
 }
 
@@ -542,26 +799,25 @@ async function uploadImageToGemini(
   return res.body.trim();
 }
 
-export async function generateWithGeminiCookies(params: {
-  psid: string;
-  psidts: string;
+async function executeSingleTurn(params: {
+  credentials: CookieCredentialsInput;
   prompt: string;
   files: UploadedImageInput[];
   requestedModel?: string;
+  extendedThinking?: boolean;
 }): Promise<{
   text: string;
+  thoughts: string;
   model: string;
-  rotatedCookies?: { psid: string; psidts: string };
+  rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
-  const ctx = await initSessionFromCookies(params.psid, params.psidts);
-
-  // Discover user account status + available models
+  const ctx = await initSessionFromCredentials(params.credentials);
   const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
   const { statusCode: accountStatus, models } = parseModelsFromBatchExec(statusRes.body);
 
   if (accountStatus === 1016) {
     throw new GeminiWebError(
-      'Google session cookies are unauthenticated or expired (1016). Please update __Secure-1PSID and __Secure-1PSIDTS in Cookie Admin.',
+      'Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.',
       401,
       'AUTH_ERROR',
     );
@@ -575,13 +831,18 @@ export async function generateWithGeminiCookies(params: {
   }
   if (accountStatus !== null && accountStatus !== 1000) {
     throw new GeminiWebError(
-      `Google account rejected web access (status ${accountStatus}). Check your Google account in Gemini web.`,
+      `Google account rejected web access (status ${accountStatus}).`,
       403,
       'ACCOUNT_RESTRICTED',
     );
   }
 
-  const { selected, label: modelLabel } = selectTargetModel(models, params.requestedModel || 'pro');
+  const {
+    selected,
+    label: modelLabel,
+    extendedThinking,
+  } = selectTargetModel(models, params.requestedModel || 'gemini-auto', Boolean(params.extendedThinking));
+
   if (selected && !selected.isAvailable) {
     throw new GeminiWebError(
       `Model ${modelLabel} is unavailable for this Google session.`,
@@ -590,7 +851,6 @@ export async function generateWithGeminiCookies(params: {
     );
   }
 
-  // Upload attached images (if any)
   let reqFileData: unknown[] | null = null;
   if (params.files.length > 0) {
     const uploadedUrls = await Promise.all(
@@ -606,7 +866,7 @@ export async function generateWithGeminiCookies(params: {
     ctx.reqId += 100_000;
 
     const genUrl = new URL(
-      'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate',
+      buildGeminiUrl('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', ctx.authUser),
     );
     genUrl.searchParams.set('hl', ctx.language);
     genUrl.searchParams.set('_reqid', String(reqid));
@@ -634,9 +894,11 @@ export async function generateWithGeminiCookies(params: {
     innerReqList[61] = [];
     innerReqList[68] = 1;
     innerReqList[79] = selected ? selected.modelNumber : 1;
-    innerReqList[80] = 1;
+    innerReqList[80] = extendedThinking ? 2 : 1;
 
-    const modelHeaders = selected ? buildModelHeader(selected, ctx.clientSessionId) : {};
+    const modelHeaders = selected
+      ? buildModelHeader(selected, ctx.clientSessionId, extendedThinking)
+      : {};
     const form = new URLSearchParams({
       at: ctx.accessToken,
       'f.req': JSON.stringify([null, JSON.stringify(innerReqList)]),
@@ -674,6 +936,7 @@ export async function generateWithGeminiCookies(params: {
 
     const frames = parseStreamingFrames(genRes.body);
     let finalText = '';
+    let finalThoughts = '';
 
     for (const part of frames) {
       if (!Array.isArray(part)) continue;
@@ -688,7 +951,7 @@ export async function generateWithGeminiCookies(params: {
           : undefined;
       if (errCode === 1037) {
         throw new GeminiWebError(
-          `Usage limit exceeded for ${modelLabel} on this Google account (1037).`,
+          `Usage limit exceeded for ${modelLabel} on this Google account (1037). Try Gemini Flash or Gemini Auto.`,
           429,
           'RATE_LIMITED',
         );
@@ -706,6 +969,9 @@ export async function generateWithGeminiCookies(params: {
           503,
           'MODEL_UNAVAILABLE',
         );
+      }
+      if (errCode === 1013) {
+        throw new GeminiWebError('Transient Gemini upstream error (1013).', 502, 'RETRYABLE_1013');
       }
       if (typeof errCode === 'number') {
         throw new GeminiWebError(
@@ -748,34 +1014,132 @@ export async function generateWithGeminiCookies(params: {
       ) {
         candidateText = firstCandidate[22][0];
       }
+      const cleaned = cleanGeminiResponseText(candidateText);
+      if (cleaned) {
+        finalText = cleaned;
+      }
 
-      candidateText = candidateText
-        .replace(/https?:\/\/googleusercontent\.com\/(?:\w+\/)+\d+\n*/g, '')
-        .trim();
-      if (candidateText) {
-        finalText = candidateText;
+      if (
+        Array.isArray(firstCandidate[37]) &&
+        Array.isArray(firstCandidate[37][0]) &&
+        typeof firstCandidate[37][0][0] === 'string'
+      ) {
+        finalThoughts = cleanGeminiResponseText(firstCandidate[37][0][0]);
       }
     }
 
     if (!finalText) {
       throw new GeminiWebError(
-        'Gemini returned an empty response. Your __Secure-1PSIDTS cookie may need refreshing in Cookie Admin.',
+        'Gemini returned an empty response. Your cookies may need refreshing in Cookie Admin.',
         502,
         'EMPTY_RESPONSE',
       );
     }
 
-    const nextPsid = ctx.cookies.get('__Secure-1PSID') || params.psid;
-    const nextPsidts = ctx.cookies.get('__Secure-1PSIDTS') || params.psidts;
-    const rotatedCookies =
-      nextPsid !== params.psid || nextPsidts !== params.psidts
-        ? { psid: nextPsid, psidts: nextPsidts }
-        : undefined;
-
-    return { text: finalText, model: modelLabel, rotatedCookies };
+    return {
+      text: finalText,
+      thoughts: finalThoughts,
+      model: modelLabel,
+      rotatedCookies: getRotatedCredentials(ctx, params.credentials),
+    };
   } finally {
     if (cid) {
       await batchExecute(ctx, 'GzXR5e', JSON.stringify([cid])).catch(() => {});
     }
   }
+}
+
+export async function generateWithGeminiCookies(params: {
+  credentials: CookieCredentialsInput;
+  prompt: string;
+  files: UploadedImageInput[];
+  requestedModel?: string;
+  extendedThinking?: boolean;
+  jsonMode?: boolean;
+  jsonSchema?: unknown;
+  maxRetries?: number;
+}): Promise<{
+  text: string;
+  thoughts: string;
+  model: string;
+  rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
+}> {
+  const maxRetries = Math.max(1, Math.min(params.maxRetries ?? 3, 5));
+
+  const effectivePrompt = params.jsonMode
+    ? [
+        'Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.',
+        params.jsonSchema
+          ? `Match this JSON Schema strictly:\n${JSON.stringify(params.jsonSchema)}`
+          : 'Return a single valid JSON object or array.',
+        '',
+        params.prompt,
+      ].join('\n')
+    : params.prompt;
+
+  let lastError: unknown = null;
+  let result: Awaited<ReturnType<typeof executeSingleTurn>> | null = null;
+
+  for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
+    try {
+      result = await executeSingleTurn({
+        credentials: params.credentials,
+        prompt: effectivePrompt,
+        files: params.files,
+        requestedModel: params.requestedModel,
+        extendedThinking: params.extendedThinking,
+      });
+      break;
+    } catch (err) {
+      lastError = err;
+      const isRetryable =
+        err instanceof GeminiWebError
+          ? err.code === 'RETRYABLE_1013' || err.code === 'EMPTY_RESPONSE' || err.statusCode >= 500
+          : true;
+      if (!isRetryable || attempt >= maxRetries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 400 * attempt));
+    }
+  }
+
+  if (!result) {
+    throw lastError instanceof Error ? lastError : new GeminiWebError('Generation failed.', 500);
+  }
+
+  if (params.jsonMode) {
+    const validJson = extractValidJsonString(result.text);
+    if (validJson) {
+      return { ...result, text: validJson };
+    }
+
+    // Best-effort single repair attempt (ntthanh2603 style)
+    const repairPrompt = [
+      effectivePrompt,
+      '',
+      'Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary).',
+    ].join('\n');
+
+    try {
+      const repaired = await executeSingleTurn({
+        credentials: params.credentials,
+        prompt: repairPrompt,
+        files: params.files,
+        requestedModel: params.requestedModel,
+        extendedThinking: params.extendedThinking,
+      });
+      const repairedJson = extractValidJsonString(repaired.text);
+      if (repairedJson) {
+        return {
+          ...repaired,
+          text: repairedJson,
+          rotatedCookies: repaired.rotatedCookies || result.rotatedCookies,
+        };
+      }
+    } catch {
+      // Fall back to cleaned raw output if repair fails
+    }
+  }
+
+  return result;
 }

@@ -18,6 +18,7 @@ Rules:
     authenticated: true,
     adminToken: null,
     activeTab: "python",
+    cookieMode: "header",
     files: [],
     running: false,
   };
@@ -34,6 +35,10 @@ Rules:
     primaryActionBtn: document.getElementById("primary-action-btn"),
     testView: document.getElementById("test-view"),
     adminView: document.getElementById("admin-view"),
+    testModel: document.getElementById("test-model"),
+    refreshModelsBtn: document.getElementById("refresh-models-btn"),
+    testThinking: document.getElementById("test-thinking"),
+    testJsonMode: document.getElementById("test-json-mode"),
     testPrompt: document.getElementById("test-prompt"),
     resetPromptBtn: document.getElementById("reset-prompt-btn"),
     testDropzone: document.getElementById("test-dropzone"),
@@ -54,9 +59,15 @@ Rules:
     loginError: document.getElementById("login-error"),
     adminShell: document.getElementById("admin-shell"),
     cookieStatusText: document.getElementById("cookie-status-text"),
+    modeHeaderBtn: document.getElementById("mode-header-btn"),
+    modePairBtn: document.getElementById("mode-pair-btn"),
+    headerFields: document.getElementById("header-fields"),
+    pairFields: document.getElementById("pair-fields"),
+    cookieHeaderInput: document.getElementById("cookie-header-input"),
     cookieForm: document.getElementById("cookie-form"),
     psidInput: document.getElementById("psid-input"),
     psidtsInput: document.getElementById("psidts-input"),
+    authUserInput: document.getElementById("auth-user-input"),
     cookieFeedback: document.getElementById("cookie-feedback"),
     snippetPre: document.getElementById("snippet-pre"),
     copySnippetBtn: document.getElementById("copy-snippet-btn"),
@@ -155,14 +166,51 @@ Rules:
   }
 
   function buildSnippet(tab) {
-    const endpoint = `${window.location.origin}/api/generate`;
+    const origin = window.location.origin;
+    const generateUrl = `${origin}/api/generate`;
+    const openaiBase = `${origin}/v1`;
     if (tab === "python") {
-      return `import requests\n\nresp = requests.post(\n    "${endpoint}",\n    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},\n    data={"prompt": "Describe this image", "model": "pro"},\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json()["text"])`;
+      return `import requests\n\nresp = requests.post(\n    "${generateUrl}",\n    headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},\n    data={"prompt": "Describe this image", "model": "gemini-auto", "json_mode": "true"},\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json()["text"])`;
+    }
+    if (tab === "openai") {
+      return `from openai import OpenAI\n\nclient = OpenAI(base_url="${openaiBase}", api_key="YOUR_APP_PASSWORD")\nresp = client.chat.completions.create(\n    model="gemini-auto",\n    messages=[{"role": "user", "content": "Return JSON with status=ok"}],\n    response_format={"type": "json_object"},\n)\nprint(resp.choices[0].message.content)`;
     }
     if (tab === "curl-img") {
-      return `curl -X POST "${endpoint}" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -F "prompt=Extract text from this photo" \\\n  -F "model=pro" \\\n  -F "files=@photo.jpg"`;
+      return `curl -X POST "${generateUrl}" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -F "prompt=Extract text from this photo" \\\n  -F "model=gemini-auto" \\\n  -F "files=@photo.jpg"`;
     }
-    return `curl -X POST "${endpoint}" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -F "prompt=Summarize this topic in 3 bullet points" \\\n  -F "model=pro"`;
+    return `curl -X POST "${openaiBase}/chat/completions" \\\n  -H "Authorization: Bearer YOUR_APP_PASSWORD" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"gemini-auto","messages":[{"role":"user","content":"Hello!"}]}'`;
+  }
+
+  function setCookieMode(mode) {
+    state.cookieMode = mode;
+    const isHeader = mode === "header";
+    els.modeHeaderBtn.classList.toggle("active", isHeader);
+    els.modePairBtn.classList.toggle("active", !isHeader);
+    els.headerFields.classList.toggle("hidden", !isHeader);
+    els.pairFields.classList.toggle("hidden", isHeader);
+  }
+
+  async function refreshModels(force = false) {
+    try {
+      const res = await fetch(force ? "/api/models?refresh=1" : "/api/models");
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        const current = els.testModel.value;
+        els.testModel.innerHTML = "";
+        data.models.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = `${m.id} — ${m.displayName}`;
+          els.testModel.append(opt);
+        });
+        if (data.models.some((m) => m.id === current)) {
+          els.testModel.value = current;
+        }
+      }
+    } catch {
+      // Keep default options
+    }
   }
 
   function renderView() {
@@ -204,10 +252,14 @@ Rules:
     const data = await res.json();
     if (!data.configured) {
       els.cookieStatusText.textContent = "Not configured";
-    } else if (data.source === "admin_store") {
-      els.cookieStatusText.textContent = "Encrypted Store · Active";
     } else {
-      els.cookieStatusText.textContent = "Env Fallback · Active";
+      const parts = [
+        data.source === "admin_store" ? "Encrypted Store" : "Env Fallback",
+        data.mode === "header" ? "Header" : "Pair",
+        data.authUser ? `/u/${data.authUser}` : null,
+        data.fingerprint ? `#${data.fingerprint}` : null,
+      ].filter(Boolean);
+      els.cookieStatusText.textContent = parts.join(" · ");
     }
   }
 
@@ -228,14 +280,16 @@ Rules:
 
     state.running = true;
     els.runTestBtn.disabled = true;
-    els.runTestBtn.textContent = "Running Extraction...";
+    els.runTestBtn.textContent = "Running & Auto-Deleting Chat...";
     els.testError.classList.add("hidden");
     els.testEmpty.classList.add("hidden");
 
     try {
       const form = new FormData();
       form.append("prompt", prompt);
-      form.append("model", "pro");
+      form.append("model", els.testModel.value || "gemini-auto");
+      form.append("thinking", els.testThinking.checked ? "true" : "false");
+      form.append("json_mode", els.testJsonMode.checked ? "true" : "false");
       state.files.forEach((f, idx) => form.append("files", f.blob, `image_${idx + 1}.jpg`));
 
       const headers = adminHeaders();
@@ -248,7 +302,7 @@ Rules:
       if (!res.ok) {
         throw new Error(body.detail || `Request failed (${res.status}).`);
       }
-      els.testOutputMeta.textContent = `Model: ${body.model || "pro"}`;
+      els.testOutputMeta.textContent = `Model: ${body.model || els.testModel.value} · Auto-deleted`;
       els.testOutputPre.textContent = body.text || "";
       els.testOutputPre.classList.remove("hidden");
       els.copyOutputBtn.classList.remove("hidden");
@@ -277,6 +331,7 @@ Rules:
   async function init() {
     els.testPrompt.value = DEFAULT_PROMPT;
     els.snippetPre.textContent = buildSnippet(state.activeTab);
+    setCookieMode("header");
     try {
       const res = await fetch("/api/auth/status");
       const data = await res.json();
@@ -286,6 +341,7 @@ Rules:
       // Keep open default
     }
     renderView();
+    refreshModels(false);
   }
 
   els.navTestBtn.addEventListener("click", () => {
@@ -296,6 +352,9 @@ Rules:
     state.view = "admin";
     renderView();
   });
+  els.modeHeaderBtn.addEventListener("click", () => setCookieMode("header"));
+  els.modePairBtn.addEventListener("click", () => setCookieMode("pair"));
+  els.refreshModelsBtn.addEventListener("click", () => refreshModels(true));
   els.resetPromptBtn.addEventListener("click", () => {
     els.testPrompt.value = DEFAULT_PROMPT;
   });
@@ -351,6 +410,7 @@ Rules:
         els.cookieFeedback.textContent = "Cleared stored runtime cookies.";
         els.cookieFeedback.className = "alert-ok";
         refreshCookieStatus();
+        refreshModels(true);
       }
     }
   });
@@ -384,13 +444,23 @@ Rules:
 
   els.cookieForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const payload =
+      state.cookieMode === "header"
+        ? {
+            mode: "header",
+            cookie_header: els.cookieHeaderInput.value.trim(),
+            auth_user: els.authUserInput.value.trim(),
+          }
+        : {
+            mode: "pair",
+            secure_1psid: els.psidInput.value.trim(),
+            secure_1psidts: els.psidtsInput.value.trim(),
+            auth_user: els.authUserInput.value.trim(),
+          };
     const res = await fetch("/api/admin/cookies", {
       method: "POST",
       headers: adminHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        secure_1psid: els.psidInput.value,
-        secure_1psidts: els.psidtsInput.value,
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.status === 401) {
       state.adminToken = null;
@@ -400,15 +470,17 @@ Rules:
     }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      els.cookieFeedback.textContent = body.detail || "Failed to save cookies.";
+      els.cookieFeedback.textContent = body.detail || "Failed to validate and save cookies.";
       els.cookieFeedback.className = "alert-error";
       return;
     }
+    els.cookieHeaderInput.value = "";
     els.psidInput.value = "";
     els.psidtsInput.value = "";
-    els.cookieFeedback.textContent = "Cookies encrypted to disk and Gemini client reset.";
+    els.cookieFeedback.textContent = "Validated session, encrypted to disk, and refreshed models.";
     els.cookieFeedback.className = "alert-ok";
     refreshCookieStatus();
+    refreshModels(true);
   });
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DragEvent } from 'react';
-import { AlertCircle, Check, Copy, Play, RotateCcw, Upload, X } from 'lucide-react';
-import type { AuthStatus } from '../types.ts';
+import { AlertCircle, Check, Copy, Play, RefreshCw, RotateCcw, Upload, X } from 'lucide-react';
+import type { AuthStatus, PublicModelInfo } from '../types.ts';
 
 export const DEFAULT_EXTRACTION_PROMPT = `Extract all visible text and structured fields from the provided image(s) into clean JSON.
 
@@ -10,6 +10,13 @@ Rules:
 - Convert all ID numbers and dates to English digits (0-9), with spaces removed from ID numbers.
 - Format all dates as DD-MM-YYYY.
 - Return ONLY valid JSON with no markdown explanation.`;
+
+const FALLBACK_MODELS: PublicModelInfo[] = [
+  { id: 'gemini-auto', displayName: 'Gemini Auto (Account Default)', category: 'auto', supportsThinking: true },
+  { id: 'gemini-pro', displayName: 'Gemini Pro (Best Available Pro)', category: 'pro', supportsThinking: true },
+  { id: 'gemini-flash', displayName: 'Gemini Flash (Fast)', category: 'flash', supportsThinking: true },
+  { id: 'gemini-thinking', displayName: 'Gemini Thinking (Extended Reasoning)', category: 'thinking', supportsThinking: true },
+];
 
 interface StagedTestImage {
   id: string;
@@ -80,6 +87,7 @@ interface TesterViewProps {
   authState: AuthStatus;
   adminToken?: string | null;
   clearSignal: number;
+  modelsRefreshSignal: number;
   onHasContentChange: (hasContent: boolean) => void;
 }
 
@@ -87,9 +95,17 @@ export function TesterView({
   authState,
   adminToken,
   clearSignal,
+  modelsRefreshSignal,
   onHasContentChange,
 }: TesterViewProps) {
   const [prompt, setPrompt] = useState(DEFAULT_EXTRACTION_PROMPT);
+  const [models, setModels] = useState<PublicModelInfo[]>(FALLBACK_MODELS);
+  const [selectedModel, setSelectedModel] = useState('gemini-auto');
+  const [liveDiscovered, setLiveDiscovered] = useState(false);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [thinking, setThinking] = useState(false);
+  const [jsonMode, setJsonMode] = useState(false);
+
   const [images, setImages] = useState<StagedTestImage[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [isDragging, setIsDragging] = useState(false);
@@ -99,6 +115,30 @@ export function TesterView({
   const [copied, setCopied] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const fetchModels = useCallback(async (forceRefresh = false) => {
+    setLoadingModels(true);
+    try {
+      const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        models?: PublicModelInfo[];
+        liveDiscovered?: boolean;
+      };
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        setModels(data.models);
+        setLiveDiscovered(Boolean(data.liveDiscovered));
+      }
+    } catch {
+      // Keep fallback list
+    } finally {
+      setLoadingModels(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchModels(modelsRefreshSignal > 0);
+  }, [fetchModels, modelsRefreshSignal]);
 
   useEffect(() => {
     onHasContentChange(
@@ -188,6 +228,9 @@ export function TesterView({
     try {
       const form = new FormData();
       form.append('prompt', prompt.trim());
+      form.append('model', selectedModel);
+      form.append('thinking', thinking ? 'true' : 'false');
+      form.append('json_mode', jsonMode ? 'true' : 'false');
       images.forEach((img, idx) => {
         form.append('files', img.blob, `image_${idx + 1}.jpg`);
       });
@@ -227,7 +270,7 @@ export function TesterView({
       }
 
       setResult({
-        model: body.model || 'pro',
+        model: body.model || selectedModel,
         text: body.text || '',
       });
     } catch (err) {
@@ -251,8 +294,62 @@ export function TesterView({
 
   return (
     <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(360px,46%)_1fr]">
-      {/* Left: Prompt + Picture Upload */}
+      {/* Left: Model + Prompt + Picture Upload */}
       <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="space-y-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="tester-model"
+              className="text-xs font-semibold text-slate-900 dark:text-slate-100"
+            >
+              Gemini Version · {liveDiscovered ? 'Live Account List' : 'Default Aliases'}
+            </label>
+            <button
+              type="button"
+              onClick={() => void fetchModels(true)}
+              disabled={loadingModels}
+              className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          <select
+            id="tester-model"
+            value={selectedModel}
+            onChange={(e) => setSelectedModel(e.target.value)}
+            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          >
+            {models.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.id} — {m.displayName}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={thinking}
+                onChange={(e) => setThinking(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+              />
+              <span>Extended Thinking</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-1.5">
+              <input
+                type="checkbox"
+                checked={jsonMode}
+                onChange={(e) => setJsonMode(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+              />
+              <span>Strict JSON Mode (Auto-Repair)</span>
+            </label>
+          </div>
+        </div>
+
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <label
@@ -387,7 +484,7 @@ export function TesterView({
           className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
         >
           <Play className="h-4 w-4" />
-          <span>{running ? 'Running Stateless Extraction...' : 'Test Extraction'}</span>
+          <span>{running ? 'Running & Auto-Deleting Chat...' : 'Test Extraction'}</span>
         </button>
       </section>
 
@@ -411,7 +508,7 @@ export function TesterView({
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {result
-                  ? `Model: ${result.model} · Stateless single response`
+                  ? `Model: ${result.model} · Temporary turn + auto-deleted`
                   : 'Response from POST /api/generate will appear here'}
               </p>
             </div>
@@ -444,8 +541,8 @@ export function TesterView({
             </pre>
           ) : (
             <div className="py-10 text-center text-sm text-slate-500 dark:text-slate-400">
-              Adjust the prompt (or click <strong>Reset to Default</strong>), optionally attach or
-              paste images, and click <strong>Test Extraction</strong>.
+              Select a model version, adjust the prompt (or click <strong>Reset to Default</strong>),
+              optionally attach images, and click <strong>Test Extraction</strong>.
             </div>
           )}
         </div>

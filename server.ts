@@ -9,8 +9,14 @@ import type { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import {
+  buildPublicModelList,
+  discoverGeminiAccountModels,
   GeminiWebError,
   generateWithGeminiCookies,
+  parseCookieHeaderString,
+  sanitizeAuthUser,
+  type CookieCredentialsInput,
+  type PublicModelInfo,
   type UploadedImageInput,
 } from './geminiWebClient.ts';
 
@@ -24,6 +30,7 @@ const SESSION_COOKIE_NAME = 'gateway_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12;
 const MAX_TOTAL_BYTES = 4_500_000;
 const MAX_SINGLE_FILE_BYTES = 4_000_000;
+const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': '.jpg',
@@ -34,13 +41,23 @@ const MIME_TO_EXT: Record<string, string> = {
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 const COOKIE_SALT = 'gemini-gateway-cookie-store-v1';
 
+type CookieMode = 'header' | 'pair';
+
 interface StoredCookies {
+  mode: CookieMode;
+  cookie_header?: string;
   secure_1psid: string;
   secure_1psidts: string;
+  auth_user: string;
   updated_at: string;
 }
 
 let memoryCookieStore: StoredCookies | null = null;
+let cachedModelsEntry: {
+  fingerprint: string;
+  fetchedAt: number;
+  models: PublicModelInfo[];
+} | null = null;
 
 function getAppPassword(): string {
   return (process.env.APP_PASSWORD || '').trim();
@@ -72,6 +89,45 @@ function deriveAesKey(): Buffer {
   return crypto.pbkdf2Sync(getSigningKey(), COOKIE_SALT, 200_000, 32, 'sha256');
 }
 
+function computeFingerprint(psid: string, authUser: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${psid}|${authUser}`)
+    .digest('hex')
+    .slice(0, 12);
+}
+
+function normalizeCookieRecord(input: {
+  mode?: CookieMode;
+  cookie_header?: string;
+  secure_1psid?: string;
+  secure_1psidts?: string;
+  auth_user?: string;
+  updated_at?: string;
+}): StoredCookies {
+  const authUser = sanitizeAuthUser(input.auth_user);
+  const rawHeader = (input.cookie_header || '').trim();
+  const mode: CookieMode = input.mode || (rawHeader ? 'header' : 'pair');
+
+  let psid = (input.secure_1psid || '').trim();
+  let psidts = (input.secure_1psidts || '').trim();
+
+  if (mode === 'header' && rawHeader) {
+    const parsed = parseCookieHeaderString(rawHeader);
+    psid = parsed.get('__Secure-1PSID') || psid;
+    psidts = parsed.get('__Secure-1PSIDTS') || psidts;
+  }
+
+  return {
+    mode,
+    cookie_header: mode === 'header' ? rawHeader : undefined,
+    secure_1psid: psid,
+    secure_1psidts: psidts,
+    auth_user: authUser,
+    updated_at: input.updated_at || new Date().toISOString(),
+  };
+}
+
 async function loadCookiesFromDisk(): Promise<StoredCookies | null> {
   const storePath = getCookieStorePath();
   try {
@@ -84,12 +140,9 @@ async function loadCookiesFromDisk(): Promise<StoredCookies | null> {
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
     const parsed = JSON.parse(decrypted) as Partial<StoredCookies>;
-    if (parsed.secure_1psid && parsed.secure_1psidts) {
-      return {
-        secure_1psid: parsed.secure_1psid.trim(),
-        secure_1psidts: parsed.secure_1psidts.trim(),
-        updated_at: parsed.updated_at || new Date().toISOString(),
-      };
+    const normalized = normalizeCookieRecord(parsed);
+    if (normalized.secure_1psid && (normalized.secure_1psidts || normalized.cookie_header)) {
+      return normalized;
     }
   } catch {
     return null;
@@ -97,12 +150,17 @@ async function loadCookiesFromDisk(): Promise<StoredCookies | null> {
   return null;
 }
 
-async function saveEncryptedCookies(psid: string, psidts: string): Promise<StoredCookies> {
-  const record: StoredCookies = {
-    secure_1psid: psid.trim(),
-    secure_1psidts: psidts.trim(),
+async function saveEncryptedCookies(input: {
+  mode: CookieMode;
+  cookie_header?: string;
+  secure_1psid?: string;
+  secure_1psidts?: string;
+  auth_user?: string;
+}): Promise<StoredCookies> {
+  const record = normalizeCookieRecord({
+    ...input,
     updated_at: new Date().toISOString(),
-  };
+  });
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', deriveAesKey(), iv);
   const plaintext = Buffer.from(JSON.stringify(record), 'utf8');
@@ -113,66 +171,159 @@ async function saveEncryptedCookies(psid: string, psidts: string): Promise<Store
   await fs.mkdir(path.dirname(storePath), { recursive: true });
   await fs.writeFile(storePath, Buffer.concat([iv, tag, encrypted]), { mode: 0o600 });
   memoryCookieStore = record;
+  cachedModelsEntry = null;
   return record;
 }
 
 async function clearEncryptedCookies(): Promise<void> {
   memoryCookieStore = null;
+  cachedModelsEntry = null;
   await fs.rm(getCookieStorePath(), { force: true }).catch(() => {});
 }
 
 async function getActiveCookies(): Promise<{
-  secure_1psid: string;
-  secure_1psidts: string;
+  mode: CookieMode;
+  cookieHeader?: string;
+  psid: string;
+  psidts: string;
+  authUser: string;
   source: 'admin_store' | 'env';
+  updatedAt: string | null;
+  fingerprint: string;
 } | null> {
   if (!memoryCookieStore) {
     memoryCookieStore = await loadCookiesFromDisk();
   }
   if (memoryCookieStore) {
     return {
-      secure_1psid: memoryCookieStore.secure_1psid,
-      secure_1psidts: memoryCookieStore.secure_1psidts,
+      mode: memoryCookieStore.mode,
+      cookieHeader: memoryCookieStore.cookie_header,
+      psid: memoryCookieStore.secure_1psid,
+      psidts: memoryCookieStore.secure_1psidts,
+      authUser: memoryCookieStore.auth_user,
       source: 'admin_store',
+      updatedAt: memoryCookieStore.updated_at,
+      fingerprint: computeFingerprint(memoryCookieStore.secure_1psid, memoryCookieStore.auth_user),
     };
   }
+
+  const envHeader = (process.env.GEMINI_COOKIES || '').trim();
+  const envAuthUser = sanitizeAuthUser(process.env.GEMINI_AUTH_USER);
+  if (envHeader) {
+    const parsed = parseCookieHeaderString(envHeader);
+    const psid = parsed.get('__Secure-1PSID') || (process.env.GEMINI_SECURE_1PSID || '').trim();
+    const psidts =
+      parsed.get('__Secure-1PSIDTS') || (process.env.GEMINI_SECURE_1PSIDTS || '').trim();
+    if (psid) {
+      return {
+        mode: 'header',
+        cookieHeader: envHeader,
+        psid,
+        psidts,
+        authUser: envAuthUser,
+        source: 'env',
+        updatedAt: null,
+        fingerprint: computeFingerprint(psid, envAuthUser),
+      };
+    }
+  }
+
   const envPsid = (process.env.GEMINI_SECURE_1PSID || '').trim();
   const envPsidts = (process.env.GEMINI_SECURE_1PSIDTS || '').trim();
   if (envPsid && envPsidts) {
     return {
-      secure_1psid: envPsid,
-      secure_1psidts: envPsidts,
+      mode: 'pair',
+      psid: envPsid,
+      psidts: envPsidts,
+      authUser: envAuthUser,
       source: 'env',
+      updatedAt: null,
+      fingerprint: computeFingerprint(envPsid, envAuthUser),
     };
   }
   return null;
 }
 
 async function getCookieStatus() {
-  if (!memoryCookieStore) {
-    memoryCookieStore = await loadCookiesFromDisk();
-  }
-  if (memoryCookieStore) {
+  const active = await getActiveCookies();
+  if (!active) {
     return {
-      configured: true,
-      source: 'admin_store' as const,
-      updatedAt: memoryCookieStore.updated_at,
-    };
-  }
-  const envPsid = (process.env.GEMINI_SECURE_1PSID || '').trim();
-  const envPsidts = (process.env.GEMINI_SECURE_1PSIDTS || '').trim();
-  if (envPsid && envPsidts) {
-    return {
-      configured: true,
-      source: 'env' as const,
+      configured: false,
+      source: 'none' as const,
+      mode: null,
+      authUser: '',
+      fingerprint: null,
       updatedAt: null,
     };
   }
   return {
-    configured: false,
-    source: 'none' as const,
-    updatedAt: null,
+    configured: true,
+    source: active.source,
+    mode: active.mode,
+    authUser: active.authUser,
+    fingerprint: active.fingerprint,
+    updatedAt: active.updatedAt,
   };
+}
+
+function toCookieInput(active: NonNullable<Awaited<ReturnType<typeof getActiveCookies>>>): CookieCredentialsInput {
+  return {
+    cookieHeader: active.cookieHeader,
+    psid: active.psid,
+    psidts: active.psidts,
+    authUser: active.authUser,
+  };
+}
+
+async function persistRotatedIfNeeded(
+  active: NonNullable<Awaited<ReturnType<typeof getActiveCookies>>>,
+  rotated?: { psid: string; psidts: string; cookieHeader: string },
+): Promise<void> {
+  if (!rotated || active.source !== 'admin_store') return;
+  await saveEncryptedCookies({
+    mode: active.mode,
+    cookie_header: active.mode === 'header' ? rotated.cookieHeader : undefined,
+    secure_1psid: rotated.psid,
+    secure_1psidts: rotated.psidts,
+    auth_user: active.authUser,
+  }).catch(() => {});
+}
+
+async function getAvailableModelsCached(): Promise<{
+  models: PublicModelInfo[];
+  liveDiscovered: boolean;
+}> {
+  const active = await getActiveCookies();
+  if (!active) {
+    return {
+      models: buildPublicModelList([]),
+      liveDiscovered: false,
+    };
+  }
+
+  if (
+    cachedModelsEntry &&
+    cachedModelsEntry.fingerprint === active.fingerprint &&
+    Date.now() - cachedModelsEntry.fetchedAt < MODEL_CACHE_TTL_MS
+  ) {
+    return { models: cachedModelsEntry.models, liveDiscovered: true };
+  }
+
+  try {
+    const discovered = await discoverGeminiAccountModels(toCookieInput(active));
+    await persistRotatedIfNeeded(active, discovered.rotatedCookies);
+    cachedModelsEntry = {
+      fingerprint: active.fingerprint,
+      fetchedAt: Date.now(),
+      models: discovered.models,
+    };
+    return { models: discovered.models, liveDiscovered: true };
+  } catch {
+    return {
+      models: buildPublicModelList([]),
+      liveDiscovered: false,
+    };
+  }
 }
 
 function createSessionToken(): string {
@@ -278,6 +429,65 @@ function requireApiOrAdminAuth(req: Request, res: Response, next: NextFunction):
   });
 }
 
+function estimateTokens(text: string): number {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return Math.max(1, Math.ceil(trimmed.length / 4));
+}
+
+async function resolveImageUrlToInput(
+  urlStr: string,
+  index: number,
+  tempDir: string,
+): Promise<UploadedImageInput> {
+  if (urlStr.startsWith('data:')) {
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(urlStr);
+    if (!match) {
+      throw new GeminiWebError(`Invalid data URL image at index ${index}.`, 400, 'INVALID_IMAGE');
+    }
+    const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+    if (!ALLOWED_MIME_TYPES.has(mime)) {
+      throw new GeminiWebError(
+        `Unsupported image MIME type (${mime}). Allowed: JPEG, PNG, WEBP.`,
+        400,
+        'UNSUPPORTED_IMAGE',
+      );
+    }
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
+      throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+    }
+    const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
+    await fs.writeFile(path.join(tempDir, filename), buffer);
+    return { filename, mimeType: mime, buffer };
+  }
+
+  if (/^https?:\/\//i.test(urlStr)) {
+    const resp = await fetch(urlStr, { signal: AbortSignal.timeout(20_000) });
+    if (!resp.ok) {
+      throw new GeminiWebError(`Failed to fetch image URL (${resp.status}).`, 400, 'IMAGE_FETCH_FAILED');
+    }
+    const contentType = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    const mime = contentType === 'image/jpg' ? 'image/jpeg' : contentType;
+    if (!ALLOWED_MIME_TYPES.has(mime)) {
+      throw new GeminiWebError(
+        `Remote image has unsupported type (${mime}). Allowed: JPEG, PNG, WEBP.`,
+        400,
+        'UNSUPPORTED_IMAGE',
+      );
+    }
+    const buffer = Buffer.from(await resp.arrayBuffer());
+    if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
+      throw new GeminiWebError(`Remote image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+    }
+    const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
+    await fs.writeFile(path.join(tempDir, filename), buffer);
+    return { filename, mimeType: mime, buffer };
+  }
+
+  throw new GeminiWebError('image_url must be a data: URL or http(s) URL.', 400, 'INVALID_IMAGE_URL');
+}
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
@@ -303,7 +513,8 @@ const PYTHON_EXPORT_FILES = [
 async function createServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use('/api', (req, res, next) => {
+
+  const corsMiddleware = (req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -322,8 +533,11 @@ async function createServer() {
       return;
     }
     next();
-  });
-  app.use(express.json({ limit: '1mb' }));
+  };
+
+  app.use('/api', corsMiddleware);
+  app.use('/v1', corsMiddleware);
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -368,19 +582,105 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/models', async (req, res) => {
+    if (req.query.refresh === '1') {
+      cachedModelsEntry = null;
+    }
+    const data = await getAvailableModelsCached();
+    res.json(data);
+  });
+
+  app.get('/v1/models', requireApiOrAdminAuth, async (_req, res) => {
+    const { models } = await getAvailableModelsCached();
+    const created = Math.floor(Date.now() / 1000);
+    res.json({
+      object: 'list',
+      data: models.map((m) => ({
+        id: m.id,
+        object: 'model',
+        created,
+        owned_by: 'google-gemini-web',
+      })),
+    });
+  });
+
   app.get('/api/admin/cookies', requireAdminAuth, async (_req, res) => {
     res.json(await getCookieStatus());
   });
 
   app.post('/api/admin/cookies', requireAdminAuth, async (req, res) => {
-    const psid = typeof req.body?.secure_1psid === 'string' ? req.body.secure_1psid.trim() : '';
-    const psidts = typeof req.body?.secure_1psidts === 'string' ? req.body.secure_1psidts.trim() : '';
-    if (!psid || !psidts) {
+    const rawHeader = typeof req.body?.cookie_header === 'string' ? req.body.cookie_header.trim() : '';
+    const rawPsid = typeof req.body?.secure_1psid === 'string' ? req.body.secure_1psid.trim() : '';
+    const rawPsidts =
+      typeof req.body?.secure_1psidts === 'string' ? req.body.secure_1psidts.trim() : '';
+    const rawAuthUser = typeof req.body?.auth_user === 'string' ? req.body.auth_user.trim() : '';
+    const requestedMode: CookieMode =
+      req.body?.mode === 'header' || rawHeader ? 'header' : 'pair';
+
+    const parsedHeader = rawHeader ? parseCookieHeaderString(rawHeader) : null;
+    const psid = parsedHeader?.get('__Secure-1PSID') || rawPsid;
+    const psidts = parsedHeader?.get('__Secure-1PSIDTS') || rawPsidts;
+    const authUser = sanitizeAuthUser(rawAuthUser);
+
+    if (requestedMode === 'header') {
+      if (!rawHeader) {
+        res.status(400).json({ detail: 'Paste the full Cookie header string from gemini.google.com.' });
+        return;
+      }
+      if (!psid) {
+        res.status(400).json({
+          detail: 'The Cookie header must contain __Secure-1PSID.',
+        });
+        return;
+      }
+    } else if (!psid || !psidts) {
       res.status(400).json({ detail: 'Both __Secure-1PSID and __Secure-1PSIDTS are required.' });
       return;
     }
-    await saveEncryptedCookies(psid, psidts);
-    res.json(await getCookieStatus());
+
+    try {
+      const validation = await discoverGeminiAccountModels({
+        cookieHeader: requestedMode === 'header' ? rawHeader : undefined,
+        psid,
+        psidts,
+        authUser,
+      });
+
+      const finalPsid = validation.rotatedCookies?.psid || psid;
+      const finalPsidts = validation.rotatedCookies?.psidts || psidts;
+      const finalHeader =
+        requestedMode === 'header'
+          ? validation.rotatedCookies?.cookieHeader || rawHeader
+          : undefined;
+
+      await saveEncryptedCookies({
+        mode: requestedMode,
+        cookie_header: finalHeader,
+        secure_1psid: finalPsid,
+        secure_1psidts: finalPsidts,
+        auth_user: authUser,
+      });
+
+      cachedModelsEntry = {
+        fingerprint: computeFingerprint(finalPsid, authUser),
+        fetchedAt: Date.now(),
+        models: validation.models,
+      };
+
+      const statusPayload = await getCookieStatus();
+      res.json({
+        ...statusPayload,
+        availableModels: validation.models,
+      });
+    } catch (err) {
+      if (err instanceof GeminiWebError) {
+        res.status(err.statusCode).json({ detail: err.message });
+        return;
+      }
+      res.status(502).json({
+        detail: `Cookie validation failed: ${(err as Error).message || 'Unable to verify session.'}`,
+      });
+    }
   });
 
   app.delete('/api/admin/cookies', requireAdminAuth, async (_req, res) => {
@@ -428,7 +728,13 @@ async function createServer() {
       const requestedModel =
         typeof req.body?.model === 'string' && req.body.model.trim()
           ? req.body.model.trim()
-          : 'pro';
+          : 'gemini-auto';
+      const extendedThinking =
+        String(req.body?.thinking || '').toLowerCase() === 'true' ||
+        String(req.body?.thinking || '') === '1';
+      const jsonMode =
+        String(req.body?.json_mode || '').toLowerCase() === 'true' ||
+        String(req.body?.json_mode || '') === '1';
 
       const activeCookies = await getActiveCookies();
       const apiKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -436,7 +742,7 @@ async function createServer() {
       if (!activeCookies && !apiKey) {
         res.status(503).json({
           detail:
-            'No Google session cookies configured. Open Cookie Admin, sign in with APP_PASSWORD, and save __Secure-1PSID and __Secure-1PSIDTS.',
+            'No Google session cookies configured. Open Cookie Admin, sign in with APP_PASSWORD, and paste your Gemini Cookie header or 1PSID/1PSIDTS pair.',
         });
         return;
       }
@@ -444,11 +750,7 @@ async function createServer() {
       const tempDir = path.join(os.tmpdir(), `gemini_gw_node_${crypto.randomUUID()}`);
       try {
         await fs.mkdir(tempDir, { recursive: true });
-        const stagedImages: Array<{
-          filename: string;
-          mimeType: string;
-          buffer: Buffer;
-        }> = [];
+        const stagedImages: UploadedImageInput[] = [];
 
         for (let i = 0; i < uploadedFiles.length; i += 1) {
           const file = uploadedFiles[i];
@@ -471,26 +773,17 @@ async function createServer() {
           });
         }
 
-        // Primary execution path: use Google session cookies saved in Cookie Admin (or env)
         if (activeCookies) {
-          const webFiles: UploadedImageInput[] = stagedImages.map((img) => ({
-            filename: img.filename,
-            mimeType: img.mimeType,
-            buffer: img.buffer,
-          }));
           const webResult = await generateWithGeminiCookies({
-            psid: activeCookies.secure_1psid,
-            psidts: activeCookies.secure_1psidts,
+            credentials: toCookieInput(activeCookies),
             prompt: rawPrompt,
-            files: webFiles,
+            files: stagedImages,
             requestedModel,
+            extendedThinking,
+            jsonMode,
+            maxRetries: 3,
           });
-          if (webResult.rotatedCookies && activeCookies.source === 'admin_store') {
-            await saveEncryptedCookies(
-              webResult.rotatedCookies.psid,
-              webResult.rotatedCookies.psidts,
-            ).catch(() => {});
-          }
+          await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);
           res.json({
             success: true,
             model: webResult.model,
@@ -545,10 +838,8 @@ async function createServer() {
         let readableMsg = rawMsg;
         if (rawMsg.trim().startsWith('{')) {
           try {
-            const parsed = JSON.parse(rawMsg) as { error?: { message?: string; status?: string } };
-            if (parsed.error?.message) {
-              readableMsg = parsed.error.message;
-            }
+            const parsed = JSON.parse(rawMsg) as { error?: { message?: string } };
+            if (parsed.error?.message) readableMsg = parsed.error.message;
           } catch {
             // Keep rawMsg
           }
@@ -560,19 +851,12 @@ async function createServer() {
         ) {
           res.status(403).json({
             detail:
-              'API key free tier is unavailable on this project (403). Save your __Secure-1PSID and __Secure-1PSIDTS cookies in Cookie Admin instead—no paid API key is required.',
+              'API key free tier is unavailable on this project (403). Save your Gemini cookies in Cookie Admin instead—no paid API key is required.',
           });
           return;
         }
         if (errorObj.status === 429 || readableMsg.includes('429') || readableMsg.includes('RESOURCE_EXHAUSTED')) {
           res.status(429).json({ detail: 'Rate limit reached (429). Please retry shortly.' });
-          return;
-        }
-        if (readableMsg.includes('API_KEY_INVALID') || readableMsg.includes('API key not valid')) {
-          res.status(400).json({
-            detail:
-              'Invalid API key. Save your __Secure-1PSID and __Secure-1PSIDTS cookies in Cookie Admin or update GEMINI_API_KEY.',
-          });
           return;
         }
         res.status(500).json({ detail: readableMsg });
@@ -581,6 +865,192 @@ async function createServer() {
       }
     },
   );
+
+  // OpenAI-compatible chat completions endpoint (stateless single turn + delete)
+  app.post('/v1/chat/completions', requireApiOrAdminAuth, async (req, res) => {
+    const body = (req.body || {}) as {
+      model?: string;
+      messages?: Array<{
+        role?: string;
+        content?:
+          | string
+          | Array<{
+              type?: string;
+              text?: string;
+              image_url?: string | { url?: string };
+            }>;
+      }>;
+      stream?: boolean;
+      response_format?: {
+        type?: string;
+        json_schema?: { schema?: unknown };
+      };
+      reasoning_effort?: string;
+    };
+
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    if (messages.length === 0) {
+      res.status(400).json({
+        error: { message: 'Field "messages" must be a non-empty array.', type: 'invalid_request_error' },
+      });
+      return;
+    }
+
+    const activeCookies = await getActiveCookies();
+    if (!activeCookies) {
+      res.status(503).json({
+        error: {
+          message: 'No Google session cookies configured in Cookie Admin.',
+          type: 'service_unavailable',
+        },
+      });
+      return;
+    }
+
+    const tempDir = path.join(os.tmpdir(), `gemini_gw_oai_${crypto.randomUUID()}`);
+    try {
+      await fs.mkdir(tempDir, { recursive: true });
+
+      const promptSegments: string[] = [];
+      const stagedImages: UploadedImageInput[] = [];
+      let imgCounter = 0;
+
+      for (const msg of messages) {
+        const roleLabel = (msg.role || 'user').toUpperCase();
+        if (typeof msg.content === 'string') {
+          if (msg.content.trim()) {
+            promptSegments.push(messages.length === 1 && roleLabel === 'USER' ? msg.content.trim() : `${roleLabel}: ${msg.content.trim()}`);
+          }
+          continue;
+        }
+        if (Array.isArray(msg.content)) {
+          const textBits: string[] = [];
+          for (const part of msg.content) {
+            if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+              textBits.push(part.text.trim());
+            } else if (part?.type === 'image_url' && part.image_url) {
+              const urlVal =
+                typeof part.image_url === 'string' ? part.image_url : part.image_url.url || '';
+              if (urlVal) {
+                imgCounter += 1;
+                stagedImages.push(await resolveImageUrlToInput(urlVal, imgCounter, tempDir));
+              }
+            }
+          }
+          if (textBits.length > 0) {
+            const joined = textBits.join('\n');
+            promptSegments.push(messages.length === 1 && roleLabel === 'USER' ? joined : `${roleLabel}: ${joined}`);
+          }
+        }
+      }
+
+      const fullPrompt = promptSegments.join('\n\n').trim();
+      if (!fullPrompt) {
+        res.status(400).json({
+          error: { message: 'Messages contain no text prompt.', type: 'invalid_request_error' },
+        });
+        return;
+      }
+
+      const totalBytes = stagedImages.reduce((s, img) => s + img.buffer.byteLength, 0);
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        res.status(413).json({
+          error: { message: 'Total image payload exceeds 4.5 MB limit.', type: 'invalid_request_error' },
+        });
+        return;
+      }
+
+      const requestedModel = (body.model || 'gemini-auto').trim();
+      const jsonMode =
+        body.response_format?.type === 'json_object' ||
+        body.response_format?.type === 'json_schema';
+      const jsonSchema = body.response_format?.json_schema?.schema;
+      const extendedThinking =
+        body.reasoning_effort === 'high' || requestedModel.toLowerCase().includes('thinking');
+
+      const result = await generateWithGeminiCookies({
+        credentials: toCookieInput(activeCookies),
+        prompt: fullPrompt,
+        files: stagedImages,
+        requestedModel,
+        extendedThinking,
+        jsonMode,
+        jsonSchema,
+        maxRetries: 3,
+      });
+
+      await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
+
+      const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+      const created = Math.floor(Date.now() / 1000);
+      const promptTokens = estimateTokens(fullPrompt);
+      const completionTokens = estimateTokens(result.text);
+
+      if (body.stream) {
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Connection', 'keep-alive');
+
+        const firstChunk = {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model: result.model,
+          choices: [{ index: 0, delta: { role: 'assistant', content: result.text }, finish_reason: null }],
+        };
+        const endChunk = {
+          id: completionId,
+          object: 'chat.completion.chunk',
+          created,
+          model: result.model,
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          },
+        };
+        res.write(`data: ${JSON.stringify(firstChunk)}\n\n`);
+        res.write(`data: ${JSON.stringify(endChunk)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.json({
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model: result.model,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: result.text,
+            },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: promptTokens,
+          completion_tokens: completionTokens,
+          total_tokens: promptTokens + completionTokens,
+        },
+      });
+    } catch (err) {
+      const status = err instanceof GeminiWebError ? err.statusCode : 500;
+      const msg = (err as Error).message || 'Chat completion failed.';
+      res.status(status).json({
+        error: {
+          message: msg,
+          type: err instanceof GeminiWebError ? err.code : 'server_error',
+        },
+      });
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
 
   app.use((err: Error & { code?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err?.code === 'LIMIT_FILE_SIZE') {

@@ -1,17 +1,14 @@
 import asyncio
 import inspect
+import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
 from gemini_webapi import GeminiClient
 
-from api.cookie_store import get_active_cookies
-
-try:
-    from gemini_webapi.constants import Model as GeminiModel
-except Exception:  # pragma: no cover
-    GeminiModel = None
+from api.cookie_store import get_active_cookies, parse_cookie_header
 
 try:
     from gemini_webapi.exceptions import AuthError, GeminiError, UsageLimitExceeded
@@ -19,6 +16,12 @@ except Exception:  # pragma: no cover
     AuthError = Exception
     GeminiError = Exception
     UsageLimitExceeded = Exception
+
+_CITE_START_RE = re.compile(r"\[cite_start\]\s*")
+_CITE_TAG_RE = re.compile(r"\s*\[cite:\s*[\d,\s]+\]", re.IGNORECASE)
+_ARTIFACT_RE = re.compile(r"https?://googleusercontent\.com/(?:\w+/)+\d+\n*")
+_FENCE_SUFFIX_RE = re.compile(r"(```[a-zA-Z0-9_+-]*)\?[a-zA-Z0-9_=-]+")
+_CODE_FENCE_RE = re.compile(r"^```(?:[a-zA-Z0-9_+-]+)?\s*\n([\s\S]*?)\n?```$", re.IGNORECASE)
 
 
 class GenerationServiceError(Exception):
@@ -29,30 +32,173 @@ class GenerationServiceError(Exception):
         self.code = code
 
 
-def _discover_pro_model() -> Any:
-    """Dynamically resolve the highest available Pro model. Never silently downgrade to Flash."""
-    if GeminiModel is not None:
-        pro_candidates = []
-        for member in GeminiModel:
-            name_upper = member.name.upper()
-            val_str = str(getattr(member, "model_name", member.value)).lower()
-            if ("PRO" in name_upper or "pro" in val_str) and "FLASH" not in name_upper and "flash" not in val_str:
-                pro_candidates.append((name_upper, member))
-        if pro_candidates:
-            pro_candidates.sort(key=lambda item: item[0], reverse=True)
-            return pro_candidates[0][1]
-    return "gemini-2.5-pro"
+def clean_response_text(raw: str) -> str:
+    if not raw:
+        return ""
+    text = _ARTIFACT_RE.sub("", raw)
+    text = _CITE_START_RE.sub("", text)
+    text = _CITE_TAG_RE.sub("", text)
+    text = _FENCE_SUFFIX_RE.sub(r"\1", text)
+    return text.strip()
 
 
-def _resolve_requested_model(requested_model: str) -> tuple[Any, str]:
-    normalized = (requested_model or "pro").strip().lower()
-    if normalized in {"pro", "default", ""}:
-        resolved = _discover_pro_model()
-        label = getattr(resolved, "model_name", None) or getattr(resolved, "value", None) or str(resolved)
-        if isinstance(label, tuple):
-            label = str(label[0])
-        return resolved, str(label)
-    return normalized, normalized
+def extract_valid_json(text: str) -> str | None:
+    trimmed = text.strip()
+    if not trimmed:
+        return None
+    candidates = [trimmed]
+    fence_match = _CODE_FENCE_RE.match(trimmed)
+    unfenced = fence_match.group(1).strip() if fence_match else trimmed
+    if unfenced != trimmed:
+        candidates.append(unfenced)
+
+    for opener, closer in [("{", "}"), ("[", "]")]:
+        start = unfenced.find(opener)
+        end = unfenced.rfind(closer)
+        if start != -1 and end > start:
+            candidates.append(unfenced[start : end + 1])
+
+    for candidate in candidates:
+        try:
+            json.loads(candidate)
+            return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _classify_category(name: str) -> str:
+    lower = name.lower()
+    if "auto" in lower:
+        return "auto"
+    if "thinking" in lower:
+        return "thinking"
+    if "flash" in lower:
+        return "flash"
+    if "pro" in lower or "advanced" in lower:
+        return "pro"
+    return "other"
+
+
+def _build_public_models_from_client(client: GeminiClient | None) -> list[dict[str, Any]]:
+    seen: set[str] = {"gemini-auto"}
+    result: list[dict[str, Any]] = [
+        {
+            "id": "gemini-auto",
+            "displayName": "Gemini Auto (Account Default)",
+            "category": "auto",
+            "supportsThinking": True,
+        }
+    ]
+
+    registry = getattr(client, "_model_registry", None) if client is not None else None
+    if isinstance(registry, dict):
+        for model_obj in registry.values():
+            if not getattr(model_obj, "is_available", True):
+                continue
+            model_name = str(getattr(model_obj, "model_name", "") or "").strip()
+            display_name = str(getattr(model_obj, "display_name", "") or model_name).strip()
+            if not model_name or model_name.lower() in seen:
+                continue
+            seen.add(model_name.lower())
+            result.append(
+                {
+                    "id": model_name,
+                    "displayName": display_name,
+                    "category": _classify_category(f"{model_name} {display_name}"),
+                    "supportsThinking": True,
+                }
+            )
+
+    for alias_id, display, category in [
+        ("gemini-pro", "Gemini Pro (Best Available Pro)", "pro"),
+        ("gemini-flash", "Gemini Flash (Fast)", "flash"),
+        ("gemini-thinking", "Gemini Thinking (Extended Reasoning)", "thinking"),
+    ]:
+        if alias_id not in seen:
+            seen.add(alias_id)
+            result.append(
+                {
+                    "id": alias_id,
+                    "displayName": display,
+                    "category": category,
+                    "supportsThinking": True,
+                }
+            )
+
+    return result
+
+
+def _resolve_model_for_client(
+    client: GeminiClient,
+    requested_model: str,
+    extended_thinking: bool,
+) -> tuple[Any, str, bool]:
+    req = (requested_model or "gemini-auto").strip().lower()
+    thinking = extended_thinking or ("thinking" in req)
+    registry = getattr(client, "_model_registry", None)
+    available: list[Any] = (
+        [m for m in registry.values() if getattr(m, "is_available", True)]
+        if isinstance(registry, dict)
+        else []
+    )
+
+    if req in {"", "auto", "default", "gemini-auto"}:
+        if available:
+            first = available[0]
+            return first, str(getattr(first, "model_name", "gemini-auto")), thinking
+        return None, "gemini-auto", thinking
+
+    if req in {"thinking", "gemini-thinking"}:
+        thinking = True
+        for m in available:
+            hay = f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+            if "thinking" in hay:
+                return m, str(getattr(m, "model_name", "gemini-thinking")), True
+        for m in available:
+            hay = f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+            if "pro" in hay:
+                return m, str(getattr(m, "model_name", "gemini-pro")), True
+        if available:
+            return available[0], str(getattr(available[0], "model_name", "gemini-thinking")), True
+        return None, "gemini-thinking", True
+
+    if req in {"pro", "gemini-pro", "gemini-advanced"}:
+        pro_list = [
+            m
+            for m in available
+            if (
+                "pro" in f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+                or "advanced" in f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+            )
+            and "flash" not in f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+        ]
+        if pro_list:
+            pro_list.sort(key=lambda x: str(getattr(x, "display_name", "")), reverse=True)
+            return pro_list[0], str(getattr(pro_list[0], "model_name", "gemini-pro")), thinking
+        if available:
+            return available[0], str(getattr(available[0], "model_name", "gemini-auto")), thinking
+        return "gemini-pro", "gemini-pro", thinking
+
+    if req in {"flash", "gemini-flash"}:
+        flash_list = [
+            m
+            for m in available
+            if "flash" in f"{getattr(m, 'model_name', '')} {getattr(m, 'display_name', '')}".lower()
+        ]
+        if flash_list:
+            flash_list.sort(key=lambda x: str(getattr(x, "display_name", "")), reverse=True)
+            return flash_list[0], str(getattr(flash_list[0], "model_name", "gemini-flash")), thinking
+        return "gemini-flash", "gemini-flash", thinking
+
+    clean_req = req.removesuffix("-thinking")
+    for m in available:
+        name = str(getattr(m, "model_name", "")).lower()
+        aliases = [str(a).lower() for a in getattr(m, "aliases", [])]
+        if name == req or name == clean_req or req in aliases or clean_req in aliases:
+            return m, str(getattr(m, "model_name", req)), thinking
+
+    return req, req, thinking
 
 
 def _should_auto_refresh() -> bool:
@@ -61,15 +207,24 @@ def _should_auto_refresh() -> bool:
     return os.getenv("GEMINI_AUTO_REFRESH", "true").strip().lower() in {"1", "true", "yes"}
 
 
+def _max_retries() -> int:
+    try:
+        return max(1, min(int(os.getenv("GEMINI_MAX_RETRIES", "3")), 5))
+    except ValueError:
+        return 3
+
+
 def _build_client() -> GeminiClient:
-    cookies = get_active_cookies()
-    if cookies is None:
+    active = get_active_cookies()
+    if active is None:
         raise GenerationServiceError(
-            "Google session cookies are not configured. Sign in to the Cookie Admin UI and save __Secure-1PSID and __Secure-1PSIDTS.",
+            "Google session cookies are not configured. Sign in to Cookie Admin and paste your Cookie header or 1PSID/1PSIDTS pair.",
             status_code=503,
             code="COOKIES_MISSING",
         )
-    psid, psidts, _source = cookies
+
+    psid = active["secure_1psid"]
+    psidts = active["secure_1psidts"]
 
     init_sig = inspect.signature(GeminiClient.__init__)
     kwargs: dict[str, Any] = {}
@@ -82,7 +237,18 @@ def _build_client() -> GeminiClient:
         if "cookie_path" in init_sig.parameters:
             kwargs["cookie_path"] = cookie_dir
 
-    return GeminiClient(psid, psidts, **kwargs)
+    client = GeminiClient(psid, psidts, **kwargs)
+
+    # Inject auxiliary cookies from full browser Cookie header if provided
+    if active.get("mode") == "header" and active.get("cookie_header"):
+        extra = parse_cookie_header(active["cookie_header"])
+        client_cookies = getattr(client, "cookies", None)
+        if isinstance(client_cookies, dict):
+            for k, v in extra.items():
+                if k not in client_cookies and v:
+                    client_cookies[k] = v
+
+    return client
 
 
 _client_lock = asyncio.Lock()
@@ -119,19 +285,50 @@ async def _get_initialized_client() -> GeminiClient:
         return _persistent_client
 
 
-async def run_stateless_generate(
+async def discover_models() -> tuple[list[dict[str, Any]], bool]:
+    active = get_active_cookies()
+    if active is None:
+        return _build_public_models_from_client(None), False
+
+    auto_refresh = _should_auto_refresh()
+    client: GeminiClient | None = None
+    try:
+        client = await _get_initialized_client()
+        return _build_public_models_from_client(client), True
+    except AuthError as exc:
+        await reset_persistent_client()
+        raise GenerationServiceError(
+            "Google session cookies expired or invalid. Update them in Cookie Admin.",
+            status_code=401,
+            code="AUTH_ERROR",
+        ) from exc
+    except Exception as exc:
+        await reset_persistent_client()
+        raise GenerationServiceError(
+            f"Failed to validate Gemini session: {exc}",
+            status_code=502,
+            code="SESSION_CHECK_FAILED",
+        ) from exc
+    finally:
+        if not auto_refresh and client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
+
+
+async def _execute_single_turn(
     prompt: str,
     file_paths: list[Path],
-    requested_model: str = "pro",
+    requested_model: str,
+    extended_thinking: bool,
 ) -> tuple[str, str]:
-    """
-    Execute a single, stateless generate_content() call with optional image files.
-    Passes temporary=True when supported and deletes response.cid in finally:.
-    """
     auto_refresh = _should_auto_refresh()
     client: GeminiClient | None = None
     response: Any = None
-    model_obj, model_label = _resolve_requested_model(requested_model)
+    model_label = requested_model or "gemini-auto"
 
     try:
         try:
@@ -141,7 +338,7 @@ async def run_stateless_generate(
         except AuthError as exc:
             await reset_persistent_client()
             raise GenerationServiceError(
-                "Google session cookies expired or invalid (AuthError). Update __Secure-1PSID and __Secure-1PSIDTS in Cookie Admin.",
+                "Google session cookies expired or invalid (AuthError). Update them in Cookie Admin.",
                 status_code=401,
                 code="AUTH_ERROR",
             ) from exc
@@ -153,12 +350,19 @@ async def run_stateless_generate(
                 code="CLIENT_INIT_FAILED",
             ) from exc
 
+        model_obj, model_label, thinking_flag = _resolve_model_for_client(
+            client, requested_model, extended_thinking
+        )
         gen_sig = inspect.signature(client.generate_content)
-        gen_kwargs: dict[str, Any] = {"model": model_obj}
+        gen_kwargs: dict[str, Any] = {}
+        if model_obj is not None:
+            gen_kwargs["model"] = model_obj
         if file_paths:
             gen_kwargs["files"] = [str(p) for p in file_paths]
         if "temporary" in gen_sig.parameters:
             gen_kwargs["temporary"] = True
+        if "extended_thinking" in gen_sig.parameters and thinking_flag:
+            gen_kwargs["extended_thinking"] = True
 
         try:
             response = await asyncio.wait_for(
@@ -180,7 +384,7 @@ async def run_stateless_generate(
             ) from exc
         except UsageLimitExceeded as exc:
             raise GenerationServiceError(
-                f"Active Pro model ({model_label}) is rate-limited on this account.",
+                f"Model ({model_label}) is rate-limited on this account.",
                 status_code=429,
                 code="RATE_LIMITED",
             ) from exc
@@ -189,15 +393,15 @@ async def run_stateless_generate(
             lower = msg.lower()
             if "429" in lower or "rate" in lower or "limit" in lower:
                 raise GenerationServiceError(
-                    f"Pro model ({model_label}) is rate-limited (429).",
+                    f"Model ({model_label}) is rate-limited (429).",
                     status_code=429,
                     code="RATE_LIMITED",
                 ) from exc
-            if "model" in lower or "unavailable" in lower:
+            if "1013" in lower:
                 raise GenerationServiceError(
-                    f"Requested model ({model_label}) is unavailable: {msg}",
-                    status_code=503,
-                    code="MODEL_UNAVAILABLE",
+                    f"Transient Gemini upstream error (1013): {msg}",
+                    status_code=502,
+                    code="RETRYABLE_1013",
                 ) from exc
             raise GenerationServiceError(
                 f"Gemini generation error: {msg}",
@@ -205,15 +409,14 @@ async def run_stateless_generate(
                 code="GEMINI_ERROR",
             ) from exc
 
-        text = getattr(response, "text", None) or ""
-        if not text.strip():
+        cleaned = clean_response_text(getattr(response, "text", None) or "")
+        if not cleaned:
             raise GenerationServiceError(
                 "Model returned an empty response.",
                 status_code=502,
                 code="EMPTY_RESPONSE",
             )
-        return text, model_label
-
+        return cleaned, model_label
     finally:
         cid = getattr(response, "cid", None) if response is not None else None
         if client is not None and cid:
@@ -231,3 +434,72 @@ async def run_stateless_generate(
                     await close_fn()
                 except Exception:
                     pass
+
+
+async def run_stateless_generate(
+    prompt: str,
+    file_paths: list[Path],
+    requested_model: str = "gemini-auto",
+    extended_thinking: bool = False,
+    json_mode: bool = False,
+    json_schema: Any = None,
+) -> tuple[str, str]:
+    effective_prompt = prompt
+    if json_mode:
+        schema_note = (
+            f"Match this JSON Schema strictly:\n{json.dumps(json_schema)}"
+            if json_schema
+            else "Return a single valid JSON object or array."
+        )
+        effective_prompt = (
+            "Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.\n"
+            f"{schema_note}\n\n{prompt}"
+        )
+
+    retries = _max_retries()
+    last_exc: GenerationServiceError | None = None
+    text = ""
+    model_label = requested_model
+
+    for attempt in range(1, retries + 1):
+        try:
+            text, model_label = await _execute_single_turn(
+                prompt=effective_prompt,
+                file_paths=file_paths,
+                requested_model=requested_model,
+                extended_thinking=extended_thinking,
+            )
+            break
+        except GenerationServiceError as exc:
+            last_exc = exc
+            retryable = exc.code in {"RETRYABLE_1013", "EMPTY_RESPONSE"} or exc.status_code >= 500
+            if not retryable or attempt >= retries:
+                raise
+            await asyncio.sleep(0.4 * attempt)
+
+    if not text and last_exc is not None:
+        raise last_exc
+
+    if json_mode:
+        valid = extract_valid_json(text)
+        if valid:
+            return valid, model_label
+
+        repair_prompt = (
+            f"{effective_prompt}\n\n"
+            "Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary)."
+        )
+        try:
+            repaired_text, repaired_model = await _execute_single_turn(
+                prompt=repair_prompt,
+                file_paths=file_paths,
+                requested_model=requested_model,
+                extended_thinking=extended_thinking,
+            )
+            valid_repaired = extract_valid_json(repaired_text)
+            if valid_repaired:
+                return valid_repaired, repaired_model
+        except Exception:
+            pass
+
+    return text, model_label
