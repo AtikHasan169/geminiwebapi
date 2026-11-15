@@ -2,12 +2,14 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -15,11 +17,27 @@ except Exception:  # pragma: no cover
     Fernet = None  # type: ignore[assignment]
     InvalidToken = Exception  # type: ignore[assignment]
 
+try:
+    from pymongo import MongoClient
+except Exception:  # pragma: no cover
+    MongoClient = None  # type: ignore[assignment]
+
+logger = logging.getLogger("gemini_gateway")
+
 _EPHEMERAL_KEY_MATERIAL = secrets.token_hex(32)
 _SALT = b"gemini-gateway-cookie-store-v1"
+_MONGO_DOC_ID = "active_session"
+_MONGO_COLLECTION = "cookie_sessions"
 
 # In-memory cache of runtime cookies saved via Cookie Admin
 _memory_store: Optional[Dict[str, Any]] = None
+_memory_backend: str = "none"
+
+# Cached MongoClient instance across warm serverless invocations
+_mongo_client: Any = None
+_mongo_client_uri: str = ""
+_last_mongo_error: Optional[str] = None
+_last_mongo_connected: bool = False
 
 
 def clean_single_cookie_value(raw_val: str, cookie_name: str = "") -> str:
@@ -31,6 +49,89 @@ def clean_single_cookie_value(raw_val: str, cookie_name: str = "") -> str:
     if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
         val = val[1:-1].strip()
     return val
+
+
+def _clean_env_value(raw: Optional[str]) -> str:
+    val = (raw or "").strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+        val = val[1:-1].strip()
+    return val
+
+
+def get_mongo_uri() -> str:
+    for key in ("MONGODB_URI", "MONGO_URI", "MONGODB_URL"):
+        val = _clean_env_value(os.getenv(key, ""))
+        if val:
+            return val
+    return ""
+
+
+def get_mongo_db_name(uri: str = "") -> str:
+    explicit = _clean_env_value(os.getenv("MONGODB_DB_NAME", "")) or _clean_env_value(
+        os.getenv("MONGODB_DATABASE", "")
+    )
+    if explicit:
+        return explicit
+    target_uri = uri or get_mongo_uri()
+    if target_uri:
+        try:
+            parsed = urlparse(target_uri)
+            path_db = (parsed.path or "").lstrip("/").split("/")[0].strip()
+            if path_db:
+                return path_db
+        except Exception:
+            pass
+    return "gemini_gateway"
+
+
+def _get_mongo_collection() -> Optional[Any]:
+    global _mongo_client, _mongo_client_uri, _last_mongo_error, _last_mongo_connected
+    uri = get_mongo_uri()
+    if not uri:
+        _last_mongo_connected = False
+        _last_mongo_error = None
+        return None
+    if MongoClient is None:
+        _last_mongo_connected = False
+        _last_mongo_error = "pymongo package is not installed in this Python runtime."
+        return None
+
+    try:
+        if _mongo_client is None or _mongo_client_uri != uri:
+            _mongo_client = MongoClient(
+                uri,
+                serverSelectionTimeoutMS=3500,
+                connectTimeoutMS=3500,
+                socketTimeoutMS=5000,
+                retryWrites=True,
+            )
+            _mongo_client_uri = uri
+        db_name = get_mongo_db_name(uri)
+        coll = _mongo_client[db_name][_MONGO_COLLECTION]
+        return coll
+    except Exception as exc:
+        _last_mongo_connected = False
+        _last_mongo_error = str(exc)[:180]
+        logger.warning("MongoDB client initialization failed: %s", _last_mongo_error)
+        return None
+
+
+def check_mongo_connection() -> bool:
+    global _last_mongo_connected, _last_mongo_error
+    coll = _get_mongo_collection()
+    if coll is None:
+        return False
+    if _last_mongo_connected:
+        return True
+    try:
+        coll.database.command("ping")
+        _last_mongo_connected = True
+        _last_mongo_error = None
+        return True
+    except Exception as exc:
+        _last_mongo_connected = False
+        _last_mongo_error = str(exc)[:180]
+        return False
 
 
 def parse_cookie_header(raw_header: str) -> Dict[str, str]:
@@ -130,7 +231,7 @@ def _get_secret_material() -> str:
         "GATEWAY_PASSWORD",
         "VITE_APP_PASSWORD",
     ):
-        val = os.getenv(key, "").strip()
+        val = _clean_env_value(os.getenv(key, ""))
         if val:
             return val
     return _EPHEMERAL_KEY_MATERIAL
@@ -143,8 +244,6 @@ def _derive_key_bytes() -> bytes:
 
 def _encrypt_bytes(plaintext: bytes) -> bytes:
     key = _derive_key_bytes()
-    if Fernet is not None:
-        return Fernet(base64.urlsafe_b64encode(key)).encrypt(plaintext)
     nonce = secrets.token_bytes(16)
     stream = b"".join(
         hashlib.sha256(key + nonce + idx.to_bytes(4, "big")).digest()
@@ -213,6 +312,75 @@ def _normalize_record(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _load_from_mongo() -> Optional[Dict[str, Any]]:
+    global _last_mongo_connected, _last_mongo_error
+    coll = _get_mongo_collection()
+    if coll is None:
+        return None
+    try:
+        doc = coll.find_one({"_id": _MONGO_DOC_ID})
+        _last_mongo_connected = True
+        _last_mongo_error = None
+        if not doc or not isinstance(doc, dict):
+            return None
+        enc_payload = doc.get("encrypted_payload")
+        if isinstance(enc_payload, str) and enc_payload.strip():
+            decrypted = _decrypt_bytes(enc_payload.strip().encode("utf-8"))
+            data = json.loads(decrypted.decode("utf-8"))
+            if isinstance(data, dict):
+                return _normalize_record(data)
+    except Exception as exc:
+        _last_mongo_connected = False
+        _last_mongo_error = str(exc)[:180]
+        logger.warning("Failed to load cookies from MongoDB: %s", _last_mongo_error)
+    return None
+
+
+def _save_to_mongo(record: Dict[str, Any], encrypted_token: bytes) -> bool:
+    global _last_mongo_connected, _last_mongo_error
+    coll = _get_mongo_collection()
+    if coll is None:
+        return False
+    try:
+        fingerprint = compute_fingerprint(record["secure_1psid"], record.get("auth_user", ""))
+        coll.update_one(
+            {"_id": _MONGO_DOC_ID},
+            {
+                "$set": {
+                    "encrypted_payload": encrypted_token.decode("utf-8"),
+                    "mode": record["mode"],
+                    "auth_user": record.get("auth_user", ""),
+                    "fingerprint": fingerprint,
+                    "updated_at": record["updated_at"],
+                    "last_refreshed_at": record["last_refreshed_at"],
+                }
+            },
+            upsert=True,
+        )
+        _last_mongo_connected = True
+        _last_mongo_error = None
+        return True
+    except Exception as exc:
+        _last_mongo_connected = False
+        _last_mongo_error = str(exc)[:180]
+        logger.warning("Failed to save cookies to MongoDB: %s", _last_mongo_error)
+        return False
+
+
+def _clear_from_mongo() -> None:
+    global _last_mongo_connected, _last_mongo_error
+    coll = _get_mongo_collection()
+    if coll is None:
+        return
+    try:
+        coll.delete_one({"_id": _MONGO_DOC_ID})
+        _last_mongo_connected = True
+        _last_mongo_error = None
+    except Exception as exc:
+        _last_mongo_connected = False
+        _last_mongo_error = str(exc)[:180]
+
+
 def _load_from_disk() -> Optional[Dict[str, Any]]:
     store_path = _get_store_path()
     if not store_path.is_file():
@@ -237,7 +405,7 @@ def save_cookies(
     updated_at: Optional[str] = None,
     last_refreshed_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    global _memory_store
+    global _memory_store, _memory_backend
     raw_header = (cookie_header or "").strip()
     psid = clean_single_cookie_value(secure_1psid, "__Secure-1PSID")
     psidts = clean_single_cookie_value(secure_1psidts, "__Secure-1PSIDTS")
@@ -276,10 +444,12 @@ def save_cookies(
         "last_refreshed_at": final_refreshed_at,
     }
 
+    token = _encrypt_bytes(json.dumps(record).encode("utf-8"))
+    saved_mongo = _save_to_mongo(record, token)
+
     try:
         store_path = _get_store_path()
         store_path.parent.mkdir(parents=True, exist_ok=True)
-        token = _encrypt_bytes(json.dumps(record).encode("utf-8"))
         store_path.write_bytes(token)
         try:
             os.chmod(store_path, 0o600)
@@ -289,12 +459,19 @@ def save_cookies(
         pass
 
     _memory_store = record
-    return {"updated_at": final_updated_at, "last_refreshed_at": final_refreshed_at}
+    _memory_backend = "mongodb" if saved_mongo else "file"
+    return {
+        "updated_at": final_updated_at,
+        "last_refreshed_at": final_refreshed_at,
+        "storage_backend": _memory_backend,
+    }
 
 
 def clear_cookies() -> None:
-    global _memory_store
+    global _memory_store, _memory_backend
     _memory_store = None
+    _memory_backend = "none"
+    _clear_from_mongo()
     store_path = _get_store_path()
     if store_path.exists():
         try:
@@ -305,7 +482,7 @@ def clear_cookies() -> None:
 
 def _get_env_cookie_header() -> str:
     for key in ("GEMINI_COOKIES", "GEMINI_COOKIE_HEADER"):
-        val = os.getenv(key, "").strip()
+        val = _clean_env_value(os.getenv(key, ""))
         if val:
             return val
     return ""
@@ -336,14 +513,23 @@ def _get_env_auth_user() -> str:
 
 
 def get_active_cookies() -> Optional[Dict[str, Any]]:
-    global _memory_store
+    global _memory_store, _memory_backend
     if _memory_store is None:
-        _memory_store = _load_from_disk()
+        mongo_record = _load_from_mongo()
+        if mongo_record is not None:
+            _memory_store = mongo_record
+            _memory_backend = "mongodb"
+        else:
+            disk_record = _load_from_disk()
+            if disk_record is not None:
+                _memory_store = disk_record
+                _memory_backend = "file"
 
     if _memory_store is not None:
         return {
             **_memory_store,
             "source": "admin_store",
+            "storage_backend": _memory_backend if _memory_backend in {"mongodb", "file"} else "file",
             "fingerprint": compute_fingerprint(
                 _memory_store["secure_1psid"], _memory_store.get("auth_user", "")
             ),
@@ -364,6 +550,7 @@ def get_active_cookies() -> Optional[Dict[str, Any]]:
                 "auth_user": env_auth_user,
                 "updated_at": None,
                 "source": "env",
+                "storage_backend": "env",
                 "fingerprint": compute_fingerprint(psid, env_auth_user),
             }
 
@@ -378,6 +565,7 @@ def get_active_cookies() -> Optional[Dict[str, Any]]:
             "auth_user": env_auth_user,
             "updated_at": None,
             "source": "env",
+            "storage_backend": "env",
             "fingerprint": compute_fingerprint(env_psid, env_auth_user),
         }
 
@@ -395,31 +583,43 @@ def get_cookie_status() -> Dict[str, Any]:
     is_vercel = bool(os.getenv("VERCEL"))
     runtime_name = "vercel" if is_vercel else "python"
     env_fallback = has_env_fallback_cookies()
+    mongo_configured = bool(get_mongo_uri())
 
     active = get_active_cookies()
+    mongo_connected = check_mongo_connection() if mongo_configured else False
+
     if active is None:
         return {
             "configured": False,
             "source": "none",
+            "storageBackend": "mongodb" if mongo_connected else "none",
+            "mongoConfigured": mongo_configured,
+            "mongoConnected": mongo_connected,
+            "mongoError": _last_mongo_error if mongo_configured and not mongo_connected else None,
             "mode": None,
             "authUser": "",
             "fingerprint": None,
             "updatedAt": None,
             "lastRefreshedAt": None,
-            "ephemeralStorage": is_vercel,
+            "ephemeralStorage": is_vercel and not mongo_connected,
             "runtime": runtime_name,
             "envFallbackConfigured": env_fallback,
         }
 
+    storage_backend = str(active.get("storage_backend") or ("mongodb" if mongo_connected else "file"))
     return {
         "configured": True,
         "source": active["source"],
+        "storageBackend": storage_backend,
+        "mongoConfigured": mongo_configured,
+        "mongoConnected": mongo_connected,
+        "mongoError": _last_mongo_error if mongo_configured and not mongo_connected else None,
         "mode": active["mode"],
         "authUser": active.get("auth_user", ""),
         "fingerprint": active.get("fingerprint"),
         "updatedAt": active.get("updated_at") or None,
         "lastRefreshedAt": active.get("last_refreshed_at") or active.get("updated_at") or None,
-        "ephemeralStorage": is_vercel,
+        "ephemeralStorage": is_vercel and not mongo_connected,
         "runtime": runtime_name,
         "envFallbackConfigured": env_fallback,
     }

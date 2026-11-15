@@ -29,6 +29,10 @@ export interface ModelsResponse {
 export interface CookieStatus {
   configured: boolean;
   source: 'admin_store' | 'env' | 'none';
+  storageBackend?: 'mongodb' | 'file' | 'env' | 'none';
+  mongoConfigured?: boolean;
+  mongoConnected?: boolean;
+  mongoError?: string | null;
   mode?: 'header' | 'pair' | null;
   authUser?: string;
   fingerprint?: string | null;

@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import {
   Check,
   Copy,
+  Database,
   KeyRound,
   LogOut,
   Moon,
@@ -114,7 +115,7 @@ const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
   },
   admin: {
     title: 'Cookie Admin & Session Store',
-    subtitle: 'Dual full-header or 1PSID/1PSIDTS encrypted cookie store with automatic RotateCookies recovery',
+    subtitle: 'MongoDB Atlas or local encrypted cookie store with automatic RotateCookies recovery',
   },
   deploy: {
     title: 'Python FastAPI Export Bundle',
@@ -320,9 +321,13 @@ export default function App() {
       setCookieStatus(body);
       void fetchModels(true);
       const count = body.availableModels?.length || 0;
+      const destLabel =
+        body.storageBackend === 'mongodb' || body.mongoConnected
+          ? 'MongoDB encrypted store'
+          : 'encrypted server disk';
       setFeedback({
         type: 'ok',
-        text: `Validated session, encrypted to server disk, and discovered ${count} model options.`,
+        text: `Validated session, saved to ${destLabel}, and discovered ${count} model options.`,
       });
     } catch (err) {
       setFeedback({
@@ -462,9 +467,15 @@ print(msg.content[0].text)`;
       ? `Session Active${accountSlot ? ` · /u/${accountSlot}` : ''}`
       : 'Admin Protected'
     : !cookieStatus.configured
-      ? 'No Cookies Saved'
+      ? cookieStatus.mongoConnected
+        ? 'MongoDB Ready · No Cookies Saved'
+        : 'No Cookies Saved'
       : [
-          cookieStatus.source === 'admin_store' ? 'Encrypted Store' : 'Env Fallback',
+          cookieStatus.storageBackend === 'mongodb'
+            ? 'MongoDB Store'
+            : cookieStatus.source === 'admin_store'
+              ? 'Encrypted Disk'
+              : 'Env Fallback',
           cookieStatus.mode === 'header' ? 'Full Header' : 'Cookie Pair',
           cookieStatus.authUser ? `/u/${cookieStatus.authUser}` : null,
           cookieStatus.fingerprint ? `#${cookieStatus.fingerprint}` : null,
@@ -602,7 +613,7 @@ print(msg.content[0].text)`;
                         Google Session Cookies
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Live-validated against Gemini, background-rotated every 8 minutes, and encrypted on disk.
+                        Live-validated against Gemini, rotated automatically, and encrypted in MongoDB or local disk.
                       </p>
                     </div>
                   </div>
@@ -635,9 +646,49 @@ print(msg.content[0].text)`;
                   </div>
                 </div>
 
-                {cookieStatus?.lastRefreshedAt && (
-                  <div className="mb-4 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    Last keep-alive check: {new Date(cookieStatus.lastRefreshedAt).toLocaleString()}
+                {/* MongoDB Connection Status Row */}
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#090D16]">
+                  <div className="flex items-center gap-2">
+                    <Database
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        cookieStatus?.mongoConnected
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : cookieStatus?.mongoConfigured
+                            ? 'text-red-500 dark:text-red-400'
+                            : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Database Persistence:
+                    </span>
+                    <span
+                      className={`font-mono ${
+                        cookieStatus?.mongoConnected
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : cookieStatus?.mongoConfigured
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      {cookieStatus?.mongoConnected
+                        ? 'MongoDB Connected (Encrypted cookie_sessions)'
+                        : cookieStatus?.mongoConfigured
+                          ? 'MongoDB Unreachable · Using Local Encrypted File Fallback'
+                          : 'Local Encrypted File Store (Set MONGODB_URI for MongoDB Atlas)'}
+                    </span>
+                  </div>
+                  {cookieStatus?.lastRefreshedAt && (
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                      Last keep-alive: {new Date(cookieStatus.lastRefreshedAt).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+
+                {cookieStatus?.mongoConfigured && !cookieStatus?.mongoConnected && cookieStatus?.mongoError && (
+                  <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                    <strong>MongoDB connection error:</strong>{' '}
+                    <span className="font-mono">{cookieStatus.mongoError}</span>. Verify{' '}
+                    <code className="font-mono">MONGODB_URI</code> and Atlas IP network access (`0.0.0.0/0` for Vercel serverless).
                   </div>
                 )}
 
@@ -651,10 +702,8 @@ print(msg.content[0].text)`;
                       </span>
                     </div>
                     <p className="mt-1">
-                      Cookies saved in Cookie Admin live in temporary <code className="font-mono">/tmp</code> storage and reset on cold starts (background auto-refresh timers are disabled on serverless). For permanent persistence across deployments and restarts, set{' '}
-                      <code className="font-mono">GEMINI_COOKIES</code> (or{' '}
-                      <code className="font-mono">GEMINI_SECURE_1PSID</code> +{' '}
-                      <code className="font-mono">GEMINI_SECURE_1PSIDTS</code>) in Vercel Project Settings &rarr; Environment Variables.
+                      Cookies saved without <code className="font-mono">MONGODB_URI</code> live in temporary <code className="font-mono">/tmp</code> storage and reset on cold starts. Set{' '}
+                      <code className="font-mono">MONGODB_URI</code> (MongoDB Atlas) in Vercel Environment Variables so cookies and rotated tokens persist permanently across cold starts and redeployments.
                     </p>
                   </div>
                 )}

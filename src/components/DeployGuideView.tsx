@@ -94,10 +94,10 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
               and preserves <code className="font-mono text-xs">COOKIE_STORE_PATH</code>.
             </p>
             <p>
-              <strong>Vercel Serverless:</strong> Enforces a 4.5 MB payload limit and wipes{' '}
-              <code className="font-mono text-xs">/tmp</code> across cold starts (set{' '}
-              <code className="font-mono text-xs">GEMINI_COOKIES</code> or{' '}
-              <code className="font-mono text-xs">GEMINI_SECURE_1PSID</code> env vars as a fallback).
+              <strong>Vercel Serverless:</strong> Add <code className="font-mono text-xs">MONGODB_URI</code>{' '}
+              (MongoDB Atlas) in Vercel Environment Variables to persist encrypted cookies and rotated{' '}
+              <code className="font-mono text-xs">1PSIDTS</code> tokens across cold starts (or set{' '}
+              <code className="font-mono text-xs">GEMINI_COOKIES</code> as a static fallback).
             </p>
           </div>
         </div>

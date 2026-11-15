@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
+import { MongoClient } from 'mongodb';
 import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -42,8 +43,11 @@ const MIME_TO_EXT: Record<string, string> = {
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 const COOKIE_SALT = 'gemini-gateway-cookie-store-v1';
+const MONGO_DOC_ID = 'active_session';
+const MONGO_COLLECTION = 'cookie_sessions';
 
 type CookieMode = 'header' | 'pair';
+type StorageBackend = 'mongodb' | 'file' | 'env' | 'none';
 
 interface StoredCookies {
   mode: CookieMode;
@@ -55,12 +59,28 @@ interface StoredCookies {
   last_refreshed_at?: string;
 }
 
+interface MongoSessionDocument {
+  _id: string;
+  encrypted_payload: string;
+  mode: CookieMode;
+  auth_user: string;
+  fingerprint: string;
+  updated_at: string;
+  last_refreshed_at: string;
+}
+
 let memoryCookieStore: StoredCookies | null = null;
+let memoryStorageBackend: StorageBackend = 'none';
 let cachedModelsEntry: {
   fingerprint: string;
   fetchedAt: number;
   models: PublicModelInfo[];
 } | null = null;
+
+let mongoClient: MongoClient | null = null;
+let mongoClientUri = '';
+let lastMongoConnected = false;
+let lastMongoError: string | null = null;
 
 function cleanEnvValue(raw?: string): string {
   let val = (raw || '').trim();
@@ -82,8 +102,23 @@ function isAuthRequired(): boolean {
   return getAppPassword().length > 0;
 }
 
+function getSecretMaterial(): string {
+  for (const key of [
+    'COOKIE_ENCRYPTION_SECRET',
+    'SESSION_SECRET',
+    'APP_PASSWORD',
+    'ADMIN_PASSWORD',
+    'GATEWAY_PASSWORD',
+    'VITE_APP_PASSWORD',
+  ]) {
+    const val = cleanEnvValue(process.env[key]);
+    if (val) return val;
+  }
+  return EPHEMERAL_SECRET;
+}
+
 function getSigningKey(): string {
-  const explicit = (process.env.SESSION_SECRET || '').trim();
+  const explicit = cleanEnvValue(process.env.SESSION_SECRET);
   if (explicit) return explicit;
   const pwd = getAppPassword();
   if (pwd) {
@@ -96,12 +131,141 @@ function getSigningKey(): string {
 }
 
 function getCookieStorePath(): string {
-  const configured = (process.env.COOKIE_STORE_PATH || '').trim();
+  const configured = cleanEnvValue(process.env.COOKIE_STORE_PATH);
   return configured || path.join(os.tmpdir(), 'gemini_cookie_store.enc');
 }
 
-function deriveAesKey(): Buffer {
-  return crypto.pbkdf2Sync(getSigningKey(), COOKIE_SALT, 200_000, 32, 'sha256');
+function deriveEncryptionKey(): Buffer {
+  return crypto.pbkdf2Sync(getSecretMaterial(), COOKIE_SALT, 200_000, 32, 'sha256');
+}
+
+function encryptStd1Token(plaintext: Buffer): string {
+  const key = deriveEncryptionKey();
+  const nonce = crypto.randomBytes(16);
+  const blocks = Math.floor(plaintext.length / 32) + 1;
+  const streamChunks: Buffer[] = [];
+  for (let idx = 0; idx < blocks; idx++) {
+    const idxBuf = Buffer.alloc(4);
+    idxBuf.writeUInt32BE(idx, 0);
+    streamChunks.push(
+      crypto.createHash('sha256').update(Buffer.concat([key, nonce, idxBuf])).digest(),
+    );
+  }
+  const stream = Buffer.concat(streamChunks).subarray(0, plaintext.length);
+  const cipher = Buffer.alloc(plaintext.length);
+  for (let i = 0; i < plaintext.length; i++) {
+    cipher[i] = plaintext[i] ^ stream[i];
+  }
+  const mac = crypto
+    .createHmac('sha256', key)
+    .update(Buffer.concat([nonce, cipher]))
+    .digest();
+  return 'STD1:' + Buffer.concat([nonce, mac, cipher]).toString('base64url');
+}
+
+function decryptStd1Token(tokenStr: string): Buffer {
+  const key = deriveEncryptionKey();
+  const raw = Buffer.from(tokenStr.slice(5), 'base64url');
+  if (raw.length < 48) {
+    throw new Error('Corrupted STD1 cookie store payload.');
+  }
+  const nonce = raw.subarray(0, 16);
+  const mac = raw.subarray(16, 48);
+  const cipher = raw.subarray(48);
+  const expectedMac = crypto
+    .createHmac('sha256', key)
+    .update(Buffer.concat([nonce, cipher]))
+    .digest();
+  if (mac.length !== expectedMac.length || !crypto.timingSafeEqual(mac, expectedMac)) {
+    throw new Error('Cookie store signature mismatch.');
+  }
+  const blocks = Math.floor(cipher.length / 32) + 1;
+  const streamChunks: Buffer[] = [];
+  for (let idx = 0; idx < blocks; idx++) {
+    const idxBuf = Buffer.alloc(4);
+    idxBuf.writeUInt32BE(idx, 0);
+    streamChunks.push(
+      crypto.createHash('sha256').update(Buffer.concat([key, nonce, idxBuf])).digest(),
+    );
+  }
+  const stream = Buffer.concat(streamChunks).subarray(0, cipher.length);
+  const plain = Buffer.alloc(cipher.length);
+  for (let i = 0; i < cipher.length; i++) {
+    plain[i] = cipher[i] ^ stream[i];
+  }
+  return plain;
+}
+
+function getMongoUri(): string {
+  for (const key of ['MONGODB_URI', 'MONGO_URI', 'MONGODB_URL']) {
+    const val = cleanEnvValue(process.env[key]);
+    if (val) return val;
+  }
+  return '';
+}
+
+function getMongoDbName(uri = ''): string {
+  const explicit =
+    cleanEnvValue(process.env.MONGODB_DB_NAME) || cleanEnvValue(process.env.MONGODB_DATABASE);
+  if (explicit) return explicit;
+  const targetUri = uri || getMongoUri();
+  if (targetUri) {
+    try {
+      const parsed = new URL(targetUri);
+      const pathDb = (parsed.pathname || '').replace(/^\/+/, '').split('/')[0]?.trim();
+      if (pathDb) return pathDb;
+    } catch {
+      // Ignore URL parse error
+    }
+  }
+  return 'gemini_gateway';
+}
+
+async function getMongoCollection() {
+  const uri = getMongoUri();
+  if (!uri) {
+    lastMongoConnected = false;
+    lastMongoError = null;
+    return null;
+  }
+  try {
+    if (!mongoClient || mongoClientUri !== uri) {
+      if (mongoClient) {
+        await mongoClient.close().catch(() => {});
+      }
+      mongoClient = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 3500,
+        connectTimeoutMS: 3500,
+        socketTimeoutMS: 5000,
+      });
+      mongoClientUri = uri;
+      await mongoClient.connect();
+    }
+    const db = mongoClient.db(getMongoDbName(uri));
+    lastMongoConnected = true;
+    lastMongoError = null;
+    return db.collection<MongoSessionDocument>(MONGO_COLLECTION);
+  } catch (err) {
+    lastMongoConnected = false;
+    lastMongoError = ((err as Error).message || 'MongoDB connection failed').slice(0, 180);
+    return null;
+  }
+}
+
+async function checkMongoConnection(): Promise<boolean> {
+  const coll = await getMongoCollection();
+  if (!coll) return false;
+  try {
+    await coll.dbName;
+    await mongoClient?.db(getMongoDbName()).command({ ping: 1 });
+    lastMongoConnected = true;
+    lastMongoError = null;
+    return true;
+  } catch (err) {
+    lastMongoConnected = false;
+    lastMongoError = ((err as Error).message || 'MongoDB ping failed').slice(0, 180);
+    return false;
+  }
 }
 
 function computeFingerprint(psid: string, authUser: string): string {
@@ -125,8 +289,8 @@ function normalizeCookieRecord(input: {
   const rawHeader = (input.cookie_header || '').trim();
   const mode: CookieMode = input.mode || (rawHeader ? 'header' : 'pair');
 
-  let psid = (input.secure_1psid || '').trim();
-  let psidts = (input.secure_1psidts || '').trim();
+  let psid = cleanSingleCookieValue(input.secure_1psid || '', '__Secure-1PSID');
+  let psidts = cleanSingleCookieValue(input.secure_1psidts || '', '__Secure-1PSIDTS');
 
   if (mode === 'header' && rawHeader) {
     const parsed = parseCookieHeaderString(rawHeader);
@@ -146,20 +310,93 @@ function normalizeCookieRecord(input: {
   };
 }
 
+async function loadCookiesFromMongo(): Promise<StoredCookies | null> {
+  const coll = await getMongoCollection();
+  if (!coll) return null;
+  try {
+    const doc = await coll.findOne({ _id: MONGO_DOC_ID });
+    lastMongoConnected = true;
+    lastMongoError = null;
+    if (!doc || typeof doc.encrypted_payload !== 'string') return null;
+    const tokenStr = doc.encrypted_payload.trim();
+    if (!tokenStr.startsWith('STD1:')) return null;
+    const decrypted = decryptStd1Token(tokenStr).toString('utf8');
+    const parsed = JSON.parse(decrypted) as Partial<StoredCookies>;
+    const normalized = normalizeCookieRecord(parsed);
+    if (normalized.secure_1psid) {
+      return normalized;
+    }
+  } catch (err) {
+    lastMongoConnected = false;
+    lastMongoError = ((err as Error).message || 'MongoDB read failed').slice(0, 180);
+  }
+  return null;
+}
+
+async function saveCookiesToMongo(record: StoredCookies, tokenStr: string): Promise<boolean> {
+  const coll = await getMongoCollection();
+  if (!coll) return false;
+  try {
+    const fingerprint = computeFingerprint(record.secure_1psid, record.auth_user);
+    await coll.updateOne(
+      { _id: MONGO_DOC_ID },
+      {
+        $set: {
+          encrypted_payload: tokenStr,
+          mode: record.mode,
+          auth_user: record.auth_user,
+          fingerprint,
+          updated_at: record.updated_at,
+          last_refreshed_at: record.last_refreshed_at || record.updated_at,
+        },
+      },
+      { upsert: true },
+    );
+    lastMongoConnected = true;
+    lastMongoError = null;
+    return true;
+  } catch (err) {
+    lastMongoConnected = false;
+    lastMongoError = ((err as Error).message || 'MongoDB write failed').slice(0, 180);
+    return false;
+  }
+}
+
+async function clearCookiesFromMongo(): Promise<void> {
+  const coll = await getMongoCollection();
+  if (!coll) return;
+  try {
+    await coll.deleteOne({ _id: MONGO_DOC_ID });
+    lastMongoConnected = true;
+    lastMongoError = null;
+  } catch (err) {
+    lastMongoConnected = false;
+    lastMongoError = ((err as Error).message || 'MongoDB delete failed').slice(0, 180);
+  }
+}
+
 async function loadCookiesFromDisk(): Promise<StoredCookies | null> {
   const storePath = getCookieStorePath();
   try {
     const raw = await fs.readFile(storePath);
+    const asText = raw.toString('utf8').trim();
+    if (asText.startsWith('STD1:')) {
+      const decrypted = decryptStd1Token(asText).toString('utf8');
+      const parsed = JSON.parse(decrypted) as Partial<StoredCookies>;
+      const normalized = normalizeCookieRecord(parsed);
+      if (normalized.secure_1psid) return normalized;
+      return null;
+    }
     if (raw.length < 29) return null;
     const iv = raw.subarray(0, 12);
     const tag = raw.subarray(12, 28);
     const ciphertext = raw.subarray(28);
-    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveAesKey(), iv);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveEncryptionKey(), iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
     const parsed = JSON.parse(decrypted) as Partial<StoredCookies>;
     const normalized = normalizeCookieRecord(parsed);
-    if (normalized.secure_1psid && (normalized.secure_1psidts || normalized.cookie_header)) {
+    if (normalized.secure_1psid) {
       return normalized;
     }
   } catch {
@@ -183,23 +420,26 @@ async function saveEncryptedCookies(input: {
     updated_at: input.updated_at || nowIso,
     last_refreshed_at: input.last_refreshed_at || nowIso,
   });
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', deriveAesKey(), iv);
   const plaintext = Buffer.from(JSON.stringify(record), 'utf8');
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
+  const tokenStr = encryptStd1Token(plaintext);
+
+  const savedMongo = await saveCookiesToMongo(record, tokenStr);
 
   const storePath = getCookieStorePath();
-  await fs.mkdir(path.dirname(storePath), { recursive: true });
-  await fs.writeFile(storePath, Buffer.concat([iv, tag, encrypted]), { mode: 0o600 });
+  await fs.mkdir(path.dirname(storePath), { recursive: true }).catch(() => {});
+  await fs.writeFile(storePath, Buffer.from(tokenStr, 'utf8'), { mode: 0o600 }).catch(() => {});
+
   memoryCookieStore = record;
+  memoryStorageBackend = savedMongo ? 'mongodb' : 'file';
   cachedModelsEntry = null;
   return record;
 }
 
 async function clearEncryptedCookies(): Promise<void> {
   memoryCookieStore = null;
+  memoryStorageBackend = 'none';
   cachedModelsEntry = null;
+  await clearCookiesFromMongo();
   await fs.rm(getCookieStorePath(), { force: true }).catch(() => {});
 }
 
@@ -210,12 +450,23 @@ async function getActiveCookies(): Promise<{
   psidts: string;
   authUser: string;
   source: 'admin_store' | 'env';
+  storageBackend: StorageBackend;
   updatedAt: string | null;
   lastRefreshedAt: string | null;
   fingerprint: string;
 } | null> {
   if (!memoryCookieStore) {
-    memoryCookieStore = await loadCookiesFromDisk();
+    const mongoRecord = await loadCookiesFromMongo();
+    if (mongoRecord) {
+      memoryCookieStore = mongoRecord;
+      memoryStorageBackend = 'mongodb';
+    } else {
+      const diskRecord = await loadCookiesFromDisk();
+      if (diskRecord) {
+        memoryCookieStore = diskRecord;
+        memoryStorageBackend = 'file';
+      }
+    }
   }
   if (memoryCookieStore) {
     return {
@@ -225,19 +476,31 @@ async function getActiveCookies(): Promise<{
       psidts: memoryCookieStore.secure_1psidts,
       authUser: memoryCookieStore.auth_user,
       source: 'admin_store',
+      storageBackend: memoryStorageBackend === 'mongodb' ? 'mongodb' : 'file',
       updatedAt: memoryCookieStore.updated_at,
       lastRefreshedAt: memoryCookieStore.last_refreshed_at || memoryCookieStore.updated_at,
       fingerprint: computeFingerprint(memoryCookieStore.secure_1psid, memoryCookieStore.auth_user),
     };
   }
 
-  const envHeader = (process.env.GEMINI_COOKIES || '').trim();
-  const envAuthUser = sanitizeAuthUser(process.env.GEMINI_AUTH_USER);
+  const envHeader = cleanEnvValue(process.env.GEMINI_COOKIES || process.env.GEMINI_COOKIE_HEADER);
+  const envAuthUser = sanitizeAuthUser(
+    process.env.GEMINI_AUTH_USER || process.env.GEMINI_ACCOUNT_INDEX,
+  );
   if (envHeader) {
     const parsed = parseCookieHeaderString(envHeader);
-    const psid = parsed.get('__Secure-1PSID') || (process.env.GEMINI_SECURE_1PSID || '').trim();
+    const psid =
+      parsed.get('__Secure-1PSID') ||
+      cleanSingleCookieValue(
+        process.env.GEMINI_SECURE_1PSID || process.env.GEMINI_COOKIE_1PSID || '',
+        '__Secure-1PSID',
+      );
     const psidts =
-      parsed.get('__Secure-1PSIDTS') || (process.env.GEMINI_SECURE_1PSIDTS || '').trim();
+      parsed.get('__Secure-1PSIDTS') ||
+      cleanSingleCookieValue(
+        process.env.GEMINI_SECURE_1PSIDTS || process.env.GEMINI_COOKIE_1PSIDTS || '',
+        '__Secure-1PSIDTS',
+      );
     if (psid) {
       return {
         mode: 'header',
@@ -246,6 +509,7 @@ async function getActiveCookies(): Promise<{
         psidts,
         authUser: envAuthUser,
         source: 'env',
+        storageBackend: 'env',
         updatedAt: null,
         lastRefreshedAt: null,
         fingerprint: computeFingerprint(psid, envAuthUser),
@@ -253,15 +517,22 @@ async function getActiveCookies(): Promise<{
     }
   }
 
-  const envPsid = (process.env.GEMINI_SECURE_1PSID || '').trim();
-  const envPsidts = (process.env.GEMINI_SECURE_1PSIDTS || '').trim();
-  if (envPsid && envPsidts) {
+  const envPsid = cleanSingleCookieValue(
+    process.env.GEMINI_SECURE_1PSID || process.env.GEMINI_COOKIE_1PSID || '',
+    '__Secure-1PSID',
+  );
+  const envPsidts = cleanSingleCookieValue(
+    process.env.GEMINI_SECURE_1PSIDTS || process.env.GEMINI_COOKIE_1PSIDTS || '',
+    '__Secure-1PSIDTS',
+  );
+  if (envPsid) {
     return {
       mode: 'pair',
       psid: envPsid,
       psidts: envPsidts,
       authUser: envAuthUser,
       source: 'env',
+      storageBackend: 'env',
       updatedAt: null,
       lastRefreshedAt: null,
       fingerprint: computeFingerprint(envPsid, envAuthUser),
@@ -271,21 +542,29 @@ async function getActiveCookies(): Promise<{
 }
 
 function hasEnvFallbackCookies(): boolean {
-  if ((process.env.GEMINI_COOKIES || '').trim()) return true;
+  if (cleanEnvValue(process.env.GEMINI_COOKIES || process.env.GEMINI_COOKIE_HEADER)) return true;
   return Boolean(
-    (process.env.GEMINI_SECURE_1PSID || '').trim() &&
-      (process.env.GEMINI_SECURE_1PSIDTS || '').trim(),
+    cleanSingleCookieValue(
+      process.env.GEMINI_SECURE_1PSID || process.env.GEMINI_COOKIE_1PSID || '',
+      '__Secure-1PSID',
+    ),
   );
 }
 
 async function getCookieStatus() {
+  const mongoConfigured = Boolean(getMongoUri());
   const active = await getActiveCookies();
-  const ephemeralStorage = Boolean(process.env.VERCEL);
+  const mongoConnected = mongoConfigured ? await checkMongoConnection() : false;
+  const ephemeralStorage = Boolean(process.env.VERCEL) && !mongoConnected;
   const envFallbackConfigured = hasEnvFallbackCookies();
   if (!active) {
     return {
       configured: false,
       source: 'none' as const,
+      storageBackend: (mongoConnected ? 'mongodb' : 'none') as StorageBackend,
+      mongoConfigured,
+      mongoConnected,
+      mongoError: mongoConfigured && !mongoConnected ? lastMongoError : null,
       mode: null,
       authUser: '',
       fingerprint: null,
@@ -299,6 +578,10 @@ async function getCookieStatus() {
   return {
     configured: true,
     source: active.source,
+    storageBackend: active.storageBackend,
+    mongoConfigured,
+    mongoConnected,
+    mongoError: mongoConfigured && !mongoConnected ? lastMongoError : null,
     mode: active.mode,
     authUser: active.authUser,
     fingerprint: active.fingerprint,

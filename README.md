@@ -193,14 +193,16 @@ Copy `.env.example` to `.env` for local runs or configure these variables in you
 | Variable | Required | Description |
 | :--- | :--- | :--- |
 | `APP_PASSWORD` | Recommended | Password protecting `/admin` and accepted as the API key across all generation endpoints |
-| `GEMINI_COOKIE_HEADER` | Optional* | Full cookie header copied from a logged-in `https://gemini.google.com` request |
-| `GEMINI_COOKIE_1PSID` | Optional* | `__Secure-1PSID` cookie value (can also be configured live via the `/admin` UI) |
-| `GEMINI_COOKIE_1PSIDTS` | Optional* | `__Secure-1PSIDTS` cookie value |
-| `GEMINI_ACCOUNT_INDEX` | Optional | Google account slot index (`0`, `1`, `2`, ...) for multi-account browser sessions |
-| `COOKIE_ENCRYPTION_SECRET` | Optional | Secret passphrase used to encrypt stored session cookies on disk (falls back to `APP_PASSWORD`) |
-| `COOKIE_STORE_PATH` | Optional | Custom path for the encrypted cookie vault JSON file |
+| `MONGODB_URI` | Recommended (Vercel) | MongoDB connection string (e.g. `mongodb+srv://...`) for persistent encrypted cookie storage across cold starts, with automatic local file fallback |
+| `MONGODB_DB_NAME` | Optional | MongoDB database name (defaults to `gemini_gateway` or the database name in `MONGODB_URI`) |
+| `GEMINI_COOKIES` / `GEMINI_COOKIE_HEADER` | Optional* | Full cookie header copied from a logged-in `https://gemini.google.com` request |
+| `GEMINI_SECURE_1PSID` | Optional* | `__Secure-1PSID` cookie value (can also be configured live via the `/admin` UI) |
+| `GEMINI_SECURE_1PSIDTS` | Optional* | `__Secure-1PSIDTS` cookie value |
+| `GEMINI_AUTH_USER` | Optional | Google account slot index (`0`, `1`, `2`, ...) for multi-account browser sessions |
+| `COOKIE_ENCRYPTION_SECRET` | Optional | Secret passphrase used to encrypt stored session cookies in MongoDB and on disk (falls back to `APP_PASSWORD`) |
+| `COOKIE_STORE_PATH` | Optional | Custom path for the local encrypted cookie fallback file |
 
-*\*Cookies can be supplied either via environment variables or interactively through the `/admin` Cookie Config UI.*
+*\*Cookies can be supplied interactively through the `/admin` Cookie Config UI (persisted encrypted in MongoDB when `MONGODB_URI` is set) or via environment variables.*
 
 ---
 
