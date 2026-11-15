@@ -1,0 +1,6 @@
+{
+  "name": "Bhata Family Card Extractor",
+  "description": "Stateless multimodal Bangladeshi NID and Birth Registration (BRN) family data extractor for fc.bhata.gov.bd with live operator workspace and Python FastAPI gemini-webapi deployment package.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

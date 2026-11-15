@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Gemini Gateway · Tester &amp; Cookie Admin</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="wordmark">Gemini Gateway</span>
+      <nav class="topnav">
+        <button type="button" id="nav-test-btn" class="nav-link active">Test Extraction</button>
+        <button type="button" id="nav-admin-btn" class="nav-link">Cookie Admin</button>
+        <button type="button" id="theme-btn" class="nav-link">Dark Mode</button>
+        <button type="button" id="logout-btn" class="nav-link hidden">Sign Out</button>
+      </nav>
+      <button type="button" id="primary-action-btn" class="btn-secondary">Clear Test</button>
+    </header>
+
+    <!-- Public Test Extraction View -->
+    <main id="test-view" class="test-grid">
+      <section class="card">
+        <div class="card-header">
+          <label for="test-prompt">Extraction Prompt</label>
+          <button type="button" id="reset-prompt-btn" class="btn-mini">Reset to Default</button>
+        </div>
+        <textarea id="test-prompt" rows="7" class="mono"></textarea>
+
+        <div class="upload-section">
+          <div class="card-header compact">
+            <span class="label-inline">Upload Pictures (Optional)</span>
+            <span id="test-payload-meta" class="meta-text mono">0 files · 0 KB / 4,500 KB</span>
+          </div>
+          <div id="test-dropzone" class="dropzone" tabindex="0">
+            <input id="test-file-input" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden />
+            <span>Drop images, click to browse, or press Ctrl+V to paste</span>
+          </div>
+          <div id="test-preview-grid" class="preview-grid"></div>
+        </div>
+
+        <div id="test-api-key-wrap" class="hidden">
+          <label for="test-api-key">APP_PASSWORD / X-API-Key</label>
+          <input id="test-api-key" type="password" placeholder="Required when APP_PASSWORD is set" />
+        </div>
+
+        <button type="button" id="run-test-btn" class="btn-primary full-width">Test Extraction</button>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>Extraction Output</h2>
+            <p id="test-output-meta" class="muted">Response from POST /api/generate will appear here</p>
+          </div>
+          <button type="button" id="copy-output-btn" class="btn-mini hidden">Copy Output</button>
+        </div>
+        <div id="test-error" class="alert-error hidden"></div>
+        <pre id="test-output-pre" class="code-block output-pre hidden"></pre>
+        <div id="test-empty" class="empty-msg">Adjust the prompt, optionally attach images, and click Test Extraction.</div>
+      </section>
+    </main>
+
+    <!-- Password-Protected Cookie Admin View -->
+    <main id="admin-view" class="container hidden">
+      <div id="login-gate" class="card login-card hidden">
+        <h1>Cookie Admin Sign In</h1>
+        <p class="muted">Enter APP_PASSWORD to manage server-side Gemini session cookies.</p>
+        <form id="login-form">
+          <label for="login-password">APP_PASSWORD</label>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+          <div id="login-error" class="alert-error hidden"></div>
+          <button type="submit" class="btn-primary full-width">Unlock Cookie Admin</button>
+        </form>
+      </div>
+
+      <div id="admin-shell" class="form-stack hidden">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>Google Session Cookies</h2>
+              <p class="muted">Encrypted at rest on server disk and cached in memory. Raw secrets are never displayed after saving.</p>
+            </div>
+            <span id="cookie-status-text" class="meta-text mono">Checking...</span>
+          </div>
+
+          <form id="cookie-form" class="form-stack">
+            <div>
+              <label for="psid-input">__Secure-1PSID</label>
+              <input id="psid-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSID value" required />
+            </div>
+            <div>
+              <label for="psidts-input">__Secure-1PSIDTS</label>
+              <input id="psidts-input" type="password" autocomplete="off" placeholder="Paste __Secure-1PSIDTS value" required />
+            </div>
+            <div id="cookie-feedback" class="hidden"></div>
+            <button type="submit" id="save-cookies-btn" class="btn-primary">Save &amp; Initialize Cookies</button>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2>External Script Usage</h2>
+              <p class="muted">Send multipart/form-data to <code class="mono">/api/generate</code> with <code class="mono">Authorization: Bearer &lt;APP_PASSWORD&gt;</code>.</p>
+            </div>
+            <div class="tab-group">
+              <button type="button" data-tab="python" class="tab-btn active">Python</button>
+              <button type="button" data-tab="curl-img" class="tab-btn">cURL + Image</button>
+              <button type="button" data-tab="curl-txt" class="tab-btn">cURL Text</button>
+            </div>
+          </div>
+
+          <pre id="snippet-pre" class="code-block"></pre>
+          <div class="snippet-actions">
+            <button type="button" id="copy-snippet-btn" class="btn-secondary">Copy Snippet</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
