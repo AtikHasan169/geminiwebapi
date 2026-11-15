@@ -154,13 +154,13 @@ print(msg.content[0].text)`,
         {protocols.map((proto) => (
           <section
             key={proto.id}
-            className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-[#111827]"
+            className="flex min-w-0 flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-[#111827]"
           >
-            <div className="space-y-3">
+            <div className="min-w-0 space-y-3">
               <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-                <div>
+                <div className="min-w-0">
                   <h3 className="text-sm font-semibold text-slate-900 dark:text-white">{proto.title}</h3>
-                  <div className="mt-1 font-mono text-xs text-emerald-700 dark:text-emerald-400">
+                  <div className="mt-1 break-words font-mono text-xs text-emerald-700 dark:text-emerald-400">
                     {proto.endpoints}
                   </div>
                 </div>
@@ -168,7 +168,7 @@ print(msg.content[0].text)`,
                 <button
                   type="button"
                   onClick={() => onOpenInPlayground(proto.id)}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                  className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 sm:min-h-0 dark:bg-emerald-600 dark:hover:bg-emerald-500"
                 >
                   <Play className="h-3 w-3" />
                   <span>Open in Playground</span>

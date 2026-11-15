@@ -25,7 +25,7 @@ export function TopBar({
 }: TopBarProps) {
   return (
     <header className="border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-[#0D1320]">
-      <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-8 px-6 py-3.5">
+      <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-4 px-4 py-3 md:gap-8 md:px-6 md:py-3.5">
         <button
           type="button"
           onClick={() => onSelectView('playground')}
@@ -36,7 +36,7 @@ export function TopBar({
 
         <nav
           aria-label="Primary navigation"
-          className="flex items-center gap-6 overflow-x-auto text-sm font-medium text-slate-600 dark:text-slate-400"
+          className="hidden items-center gap-6 overflow-x-auto text-sm font-medium text-slate-600 md:flex dark:text-slate-400"
         >
           {NAV_ITEMS.map((item) => {
             const active = activeView === item.id;
@@ -62,7 +62,7 @@ export function TopBar({
             type="button"
             onClick={onPrimaryAction}
             disabled={primaryActionDisabled}
-            className="shrink-0 whitespace-nowrap rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-45 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+            className="min-h-[40px] shrink-0 whitespace-nowrap rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-45 md:px-4 dark:bg-emerald-600 dark:hover:bg-emerald-500"
           >
             {primaryActionLabel}
           </button>

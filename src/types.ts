@@ -33,6 +33,7 @@ export interface CookieStatus {
   authUser?: string;
   fingerprint?: string | null;
   updatedAt: string | null;
+  lastRefreshedAt?: string | null;
   availableModels?: PublicModelInfo[];
 }
 

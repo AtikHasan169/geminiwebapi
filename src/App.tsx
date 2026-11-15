@@ -1,9 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Check, Copy, KeyRound, LogOut, Moon, ShieldCheck, Sun } from 'lucide-react';
+import {
+  Check,
+  Copy,
+  KeyRound,
+  LogOut,
+  Moon,
+  RefreshCw,
+  ShieldCheck,
+  Sun,
+} from 'lucide-react';
 import { DeployGuideView } from './components/DeployGuideView.tsx';
 import { DocsView } from './components/DocsView.tsx';
 import { LoginGate } from './components/LoginGate.tsx';
+import { MobileNavBar } from './components/MobileNavBar.tsx';
 import { ModelsView } from './components/ModelsView.tsx';
 import { PlaygroundView } from './components/PlaygroundView.tsx';
 import { TopBar } from './components/TopBar.tsx';
@@ -16,6 +26,28 @@ import type {
   PublicModelInfo,
   StudioView,
 } from './types.ts';
+
+const ADMIN_TOKEN_STORAGE_KEY = 'gemini_gateway_admin_token';
+
+function readStoredAdminToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredAdminToken(token: string | null): void {
+  try {
+    if (token) {
+      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
 
 type SnippetTab = 'multipart' | 'openai' | 'claude' | 'gemini';
 type CookieInputMode = 'header' | 'pair';
@@ -95,7 +127,7 @@ export default function App() {
     authRequired: false,
     authenticated: true,
   });
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminToken, setAdminToken] = useState<string | null>(() => readStoredAdminToken());
   const [activeView, setActiveView] = useState<StudioView>('playground');
   const [isDark, setIsDark] = useState(true);
 
@@ -114,10 +146,16 @@ export default function App() {
   const [psidts, setPsidts] = useState('');
   const [authUser, setAuthUser] = useState('');
   const [saving, setSaving] = useState(false);
+  const [refreshingSession, setRefreshingSession] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [snippetTab, setSnippetTab] = useState<SnippetTab>('openai');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const updateAdminToken = useCallback((nextToken: string | null) => {
+    setAdminToken(nextToken);
+    writeStoredAdminToken(nextToken);
+  }, []);
 
   const buildAdminHeaders = useCallback(
     (tokenOverride?: string | null): Record<string, string> => {
@@ -152,7 +190,7 @@ export default function App() {
           headers: buildAdminHeaders(tokenOverride),
         });
         if (res.status === 401) {
-          setAdminToken(null);
+          updateAdminToken(null);
           setAuthState({ authRequired: true, authenticated: false });
           return;
         }
@@ -165,21 +203,27 @@ export default function App() {
         // Ignore transient network error
       }
     },
-    [buildAdminHeaders],
+    [buildAdminHeaders, updateAdminToken],
   );
 
   useEffect(() => {
-    fetch('/api/auth/status')
+    const storedToken = readStoredAdminToken();
+    fetch('/api/auth/status', {
+      headers: storedToken ? { 'X-Admin-Token': storedToken } : {},
+    })
       .then((res) => res.json() as Promise<AuthStatus>)
       .then((status) => {
         setAuthState(status);
+        if (status.authRequired && !status.authenticated && storedToken) {
+          updateAdminToken(null);
+        }
         if (!status.authRequired || status.authenticated) {
-          void refreshCookieStatus();
+          void refreshCookieStatus(storedToken);
         }
       })
       .catch(() => {});
     void fetchModels(false);
-  }, [fetchModels, refreshCookieStatus]);
+  }, [fetchModels, refreshCookieStatus, updateAdminToken]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -222,14 +266,20 @@ export default function App() {
         },
         body: JSON.stringify(payload),
       });
-      const body = (await res.json().catch(() => ({}))) as CookieStatus & { detail?: string };
-      if (res.status === 401) {
-        setAdminToken(null);
+      const body = (await res.json().catch(() => ({}))) as CookieStatus & {
+        detail?: string;
+        code?: string;
+      };
+      if (res.status === 401 && body.code !== 'GOOGLE_COOKIES_INVALID') {
+        updateAdminToken(null);
         setAuthState({ authRequired: true, authenticated: false });
         return;
       }
       if (!res.ok) {
-        setFeedback({ type: 'err', text: body.detail || 'Failed to validate and save cookies.' });
+        setFeedback({
+          type: 'err',
+          text: body.detail || 'Failed to validate and save Google cookies.',
+        });
         return;
       }
       setCookieHeader('');
@@ -249,6 +299,48 @@ export default function App() {
     }
   }
 
+  async function handleRefreshCookiesSession() {
+    if (refreshingSession) return;
+    setRefreshingSession(true);
+    setFeedback(null);
+
+    try {
+      const res = await fetch('/api/admin/cookies/refresh', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+      });
+      const body = (await res.json().catch(() => ({}))) as CookieStatus & {
+        detail?: string;
+        code?: string;
+        rotated?: boolean;
+      };
+      if (res.status === 401 && body.code !== 'GOOGLE_COOKIES_INVALID') {
+        updateAdminToken(null);
+        setAuthState({ authRequired: true, authenticated: false });
+        return;
+      }
+      if (!res.ok) {
+        setFeedback({
+          type: 'err',
+          text: body.detail || 'Google session refresh failed. Paste fresh cookies.',
+        });
+        return;
+      }
+      setCookieStatus(body);
+      void fetchModels(true);
+      setFeedback({
+        type: 'ok',
+        text: body.rotated
+          ? 'Rotated Google cookies and verified SNlM0e keep-alive token.'
+          : 'Verified active Google session cookies and refreshed keep-alive timestamp.',
+      });
+    } catch {
+      setFeedback({ type: 'err', text: 'Network error while refreshing Google session.' });
+    } finally {
+      setRefreshingSession(false);
+    }
+  }
+
   async function handleClearCookies() {
     setFeedback(null);
     const res = await fetch('/api/admin/cookies', {
@@ -256,7 +348,7 @@ export default function App() {
       headers: buildAdminHeaders(),
     });
     if (res.status === 401) {
-      setAdminToken(null);
+      updateAdminToken(null);
       setAuthState({ authRequired: true, authenticated: false });
       return;
     }
@@ -269,7 +361,7 @@ export default function App() {
 
   async function handleLogout() {
     await fetch('/api/logout', { method: 'POST', headers: buildAdminHeaders() });
-    setAdminToken(null);
+    updateAdminToken(null);
     setCookieStatus(null);
     setCookieHeader('');
     setPsid('');
@@ -280,7 +372,7 @@ export default function App() {
 
   function handleLoginSuccess(token?: string) {
     const nextToken = token || null;
-    setAdminToken(nextToken);
+    updateAdminToken(nextToken);
     setAuthState({ authRequired: true, authenticated: true });
     void refreshCookieStatus(nextToken);
   }
@@ -352,7 +444,7 @@ print(msg.content[0].text)`;
   const meta = VIEW_META[activeView];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
         activeView={activeView}
         onSelectView={setActiveView}
@@ -371,17 +463,17 @@ print(msg.content[0].text)`;
         }
       />
 
-      <main className="mx-auto max-w-[1400px] space-y-6 px-6 py-6">
+      <main className="mx-auto max-w-[1400px] space-y-5 px-4 py-4 pb-24 md:space-y-6 md:px-6 md:py-6 md:pb-8">
         {/* Workspace Toolbar Header */}
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-white">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4 md:gap-4 dark:border-slate-800">
+          <div className="min-w-0">
+            <h1 className="text-base font-semibold tracking-tight text-slate-900 sm:text-lg dark:text-white">
               {meta.title}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400">{meta.subtitle}</p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
               {statusLabel}
             </span>
@@ -390,7 +482,7 @@ print(msg.content[0].text)`;
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-red-400 hover:text-red-600 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
+                className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-red-400 hover:text-red-600 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-300 dark:hover:text-red-400"
               >
                 <LogOut className="h-3.5 w-3.5" />
                 <span>Sign Out</span>
@@ -400,7 +492,7 @@ print(msg.content[0].text)`;
             <button
               type="button"
               onClick={() => setIsDark((d) => !d)}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
+              className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
               <span>{isDark ? 'Light Mode' : 'Dark Mode'}</span>
@@ -458,7 +550,7 @@ print(msg.content[0].text)`;
                 </div>
               )}
 
-              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
                   <div className="flex items-start gap-2.5">
                     <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
@@ -469,29 +561,58 @@ print(msg.content[0].text)`;
                         Google Session Cookies
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Live-validated against Gemini, encrypted on disk, and never returned to the browser.
+                        Live-validated against Gemini, background-rotated every 8 minutes, and encrypted on disk.
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 font-mono text-xs font-medium text-slate-600 dark:text-slate-300">
-                    <ShieldCheck
-                      className={`h-4 w-4 ${
-                        cookieStatus?.configured
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-slate-400'
-                      }`}
-                    />
-                    <span>{statusLabel}</span>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div className="flex items-center gap-1.5 font-mono text-xs font-medium text-slate-600 dark:text-slate-300">
+                      <ShieldCheck
+                        className={`h-4 w-4 shrink-0 ${
+                          cookieStatus?.configured
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-400'
+                        }`}
+                      />
+                      <span>{statusLabel}</span>
+                    </div>
+
+                    {cookieStatus?.configured && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshCookiesSession()}
+                        disabled={refreshingSession}
+                        className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-emerald-500 hover:text-emerald-700 disabled:opacity-50 sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${refreshingSession ? 'animate-spin' : ''}`}
+                        />
+                        <span>{refreshingSession ? 'Refreshing...' : 'Refresh Session'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
+                {cookieStatus?.lastRefreshedAt && (
+                  <div className="mb-4 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    Last keep-alive check: {new Date(cookieStatus.lastRefreshedAt).toLocaleString()}
+                  </div>
+                )}
+
+                <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-300">
+                  <strong>Prevent fast cookie expiration (Chrome / Edge DBSC):</strong> Cookies copied from a regular Chrome or Edge profile expire rapidly because active browsing rotates device-bound tokens. Open a fresh{' '}
+                  <strong>Chrome Incognito</strong> or <strong>Firefox Private</strong> window, sign in to{' '}
+                  <code className="font-mono">gemini.google.com</code>, copy the <code className="font-mono">Cookie</code> header from <code className="font-mono">otAQ7b</code>, and{' '}
+                  <strong>close the private window without clicking Sign Out</strong>.
+                </div>
+
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="inline-flex rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+                  <div className="inline-flex max-w-full overflow-x-auto rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
                     <button
                       type="button"
                       onClick={() => setCookieMode('header')}
-                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      className={`min-h-[40px] whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:min-h-0 ${
                         cookieMode === 'header'
                           ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                           : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
@@ -502,7 +623,7 @@ print(msg.content[0].text)`;
                     <button
                       type="button"
                       onClick={() => setCookieMode('pair')}
-                      className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      className={`min-h-[40px] whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:min-h-0 ${
                         cookieMode === 'pair'
                           ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                           : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
@@ -527,6 +648,9 @@ print(msg.content[0].text)`;
                         id="cookie-header-input"
                         rows={4}
                         autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={cookieHeader}
                         onChange={(e) => setCookieHeader(e.target.value)}
                         placeholder="Paste full Cookie header: __Secure-1PSID=...; __Secure-1PSIDTS=...; NID=..."
@@ -547,11 +671,14 @@ print(msg.content[0].text)`;
                           id="psid-input"
                           type="password"
                           autoComplete="off"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={psid}
                           onChange={(e) => setPsid(e.target.value)}
                           placeholder="Paste __Secure-1PSID cookie value"
                           required
-                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                          className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                       </div>
 
@@ -566,11 +693,14 @@ print(msg.content[0].text)`;
                           id="psidts-input"
                           type="password"
                           autoComplete="off"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={psidts}
                           onChange={(e) => setPsidts(e.target.value)}
                           placeholder="Paste __Secure-1PSIDTS cookie value"
                           required
-                          className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                          className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                       </div>
                     </>
@@ -591,7 +721,7 @@ print(msg.content[0].text)`;
                       value={authUser}
                       onChange={(e) => setAuthUser(e.target.value.replace(/[^\d]/g, ''))}
                       placeholder="Leave empty unless Gemini URL has /u/<number>/"
-                      className="w-full max-w-xs rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                      className="min-h-[44px] w-full max-w-xs rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                     />
                   </div>
 
@@ -612,7 +742,7 @@ print(msg.content[0].text)`;
                     <button
                       type="submit"
                       disabled={!canSubmitCookies}
-                      className="rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                      className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
                     >
                       {saving ? 'Validating & Encrypting...' : 'Save & Validate Cookies'}
                     </button>
@@ -620,7 +750,7 @@ print(msg.content[0].text)`;
                 </form>
               </section>
 
-              <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-[#111827]">
+              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -632,7 +762,7 @@ print(msg.content[0].text)`;
                     </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+                  <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
                     {(
                       [
                         ['openai', 'OpenAI SDK'],
@@ -645,7 +775,7 @@ print(msg.content[0].text)`;
                         key={key}
                         type="button"
                         onClick={() => setSnippetTab(key)}
-                        className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                        className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors sm:min-h-0 ${
                           snippetTab === key
                             ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
@@ -661,7 +791,7 @@ print(msg.content[0].text)`;
                   {getAdminSnippet(snippetTab)}
                 </pre>
 
-                <div className="mt-3 flex items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
                   <span>
                     Every request across all 4 protocols runs in temporary mode and deletes the chat in{' '}
                     <code className="font-mono">finally</code>.
@@ -669,7 +799,7 @@ print(msg.content[0].text)`;
                   <button
                     type="button"
                     onClick={() => void handleCopySnippet()}
-                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    className={`inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors sm:min-h-0 ${
                       copiedSnippet
                         ? 'bg-emerald-700 text-white'
                         : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
@@ -683,6 +813,8 @@ print(msg.content[0].text)`;
             </div>
           ))}
       </main>
+
+      <MobileNavBar activeView={activeView} onSelectView={setActiveView} />
     </div>
   );
 }

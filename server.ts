@@ -14,6 +14,7 @@ import {
   GeminiWebError,
   generateWithGeminiCookies,
   parseCookieHeaderString,
+  rotateGoogleSessionCookies,
   sanitizeAuthUser,
   type CookieCredentialsInput,
   type PublicModelInfo,
@@ -50,6 +51,7 @@ interface StoredCookies {
   secure_1psidts: string;
   auth_user: string;
   updated_at: string;
+  last_refreshed_at?: string;
 }
 
 let memoryCookieStore: StoredCookies | null = null;
@@ -104,6 +106,7 @@ function normalizeCookieRecord(input: {
   secure_1psidts?: string;
   auth_user?: string;
   updated_at?: string;
+  last_refreshed_at?: string;
 }): StoredCookies {
   const authUser = sanitizeAuthUser(input.auth_user);
   const rawHeader = (input.cookie_header || '').trim();
@@ -118,13 +121,15 @@ function normalizeCookieRecord(input: {
     psidts = parsed.get('__Secure-1PSIDTS') || psidts;
   }
 
+  const nowIso = new Date().toISOString();
   return {
     mode,
     cookie_header: mode === 'header' ? rawHeader : undefined,
     secure_1psid: psid,
     secure_1psidts: psidts,
     auth_user: authUser,
-    updated_at: input.updated_at || new Date().toISOString(),
+    updated_at: input.updated_at || nowIso,
+    last_refreshed_at: input.last_refreshed_at || input.updated_at || nowIso,
   };
 }
 
@@ -156,10 +161,14 @@ async function saveEncryptedCookies(input: {
   secure_1psid?: string;
   secure_1psidts?: string;
   auth_user?: string;
+  updated_at?: string;
+  last_refreshed_at?: string;
 }): Promise<StoredCookies> {
+  const nowIso = new Date().toISOString();
   const record = normalizeCookieRecord({
     ...input,
-    updated_at: new Date().toISOString(),
+    updated_at: input.updated_at || nowIso,
+    last_refreshed_at: input.last_refreshed_at || nowIso,
   });
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', deriveAesKey(), iv);
@@ -189,6 +198,7 @@ async function getActiveCookies(): Promise<{
   authUser: string;
   source: 'admin_store' | 'env';
   updatedAt: string | null;
+  lastRefreshedAt: string | null;
   fingerprint: string;
 } | null> {
   if (!memoryCookieStore) {
@@ -203,6 +213,7 @@ async function getActiveCookies(): Promise<{
       authUser: memoryCookieStore.auth_user,
       source: 'admin_store',
       updatedAt: memoryCookieStore.updated_at,
+      lastRefreshedAt: memoryCookieStore.last_refreshed_at || memoryCookieStore.updated_at,
       fingerprint: computeFingerprint(memoryCookieStore.secure_1psid, memoryCookieStore.auth_user),
     };
   }
@@ -223,6 +234,7 @@ async function getActiveCookies(): Promise<{
         authUser: envAuthUser,
         source: 'env',
         updatedAt: null,
+        lastRefreshedAt: null,
         fingerprint: computeFingerprint(psid, envAuthUser),
       };
     }
@@ -238,6 +250,7 @@ async function getActiveCookies(): Promise<{
       authUser: envAuthUser,
       source: 'env',
       updatedAt: null,
+      lastRefreshedAt: null,
       fingerprint: computeFingerprint(envPsid, envAuthUser),
     };
   }
@@ -254,6 +267,7 @@ async function getCookieStatus() {
       authUser: '',
       fingerprint: null,
       updatedAt: null,
+      lastRefreshedAt: null,
     };
   }
   return {
@@ -263,6 +277,7 @@ async function getCookieStatus() {
     authUser: active.authUser,
     fingerprint: active.fingerprint,
     updatedAt: active.updatedAt,
+    lastRefreshedAt: active.lastRefreshedAt,
   };
 }
 
@@ -278,14 +293,18 @@ function toCookieInput(active: NonNullable<Awaited<ReturnType<typeof getActiveCo
 async function persistRotatedIfNeeded(
   active: NonNullable<Awaited<ReturnType<typeof getActiveCookies>>>,
   rotated?: { psid: string; psidts: string; cookieHeader: string },
+  forceTimestampUpdate = false,
 ): Promise<void> {
-  if (!rotated || active.source !== 'admin_store') return;
+  if ((!rotated && !forceTimestampUpdate) || active.source !== 'admin_store') return;
   await saveEncryptedCookies({
     mode: active.mode,
-    cookie_header: active.mode === 'header' ? rotated.cookieHeader : undefined,
-    secure_1psid: rotated.psid,
-    secure_1psidts: rotated.psidts,
+    cookie_header:
+      active.mode === 'header' ? rotated?.cookieHeader || active.cookieHeader : undefined,
+    secure_1psid: rotated?.psid || active.psid,
+    secure_1psidts: rotated?.psidts || active.psidts,
     auth_user: active.authUser,
+    updated_at: active.updatedAt || undefined,
+    last_refreshed_at: new Date().toISOString(),
   }).catch(() => {});
 }
 
@@ -615,7 +634,7 @@ async function createServer() {
       return;
     }
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!verifyPassword(password)) {
+    if (!verifyPassword(password) && !verifyPassword(password.trim())) {
       res.status(401).json({ detail: 'Invalid APP_PASSWORD.' });
       return;
     }
@@ -734,11 +753,49 @@ async function createServer() {
       });
     } catch (err) {
       if (err instanceof GeminiWebError) {
-        res.status(err.statusCode).json({ detail: err.message });
+        const mappedStatus =
+          err.statusCode === 401 || err.statusCode === 403 ? 422 : err.statusCode;
+        res.status(mappedStatus).json({
+          detail: err.message,
+          code: mappedStatus === 422 ? 'GOOGLE_COOKIES_INVALID' : err.code,
+        });
         return;
       }
       res.status(502).json({
         detail: `Cookie validation failed: ${(err as Error).message || 'Unable to verify session.'}`,
+      });
+    }
+  });
+
+  app.post('/api/admin/cookies/refresh', requireAdminAuth, async (_req, res) => {
+    const active = await getActiveCookies();
+    if (!active) {
+      res.status(400).json({ detail: 'No Google session cookies configured to refresh.' });
+      return;
+    }
+
+    try {
+      const rotation = await rotateGoogleSessionCookies(toCookieInput(active));
+      await persistRotatedIfNeeded(active, rotation.rotatedCookies, true);
+      cachedModelsEntry = null;
+      const statusPayload = await getCookieStatus();
+      res.json({
+        ...statusPayload,
+        rotated: Boolean(rotation.rotatedCookies),
+      });
+    } catch (err) {
+      cachedModelsEntry = null;
+      if (err instanceof GeminiWebError) {
+        const mappedStatus =
+          err.statusCode === 401 || err.statusCode === 403 ? 422 : err.statusCode;
+        res.status(mappedStatus).json({
+          detail: err.message,
+          code: mappedStatus === 422 ? 'GOOGLE_COOKIES_INVALID' : err.code,
+        });
+        return;
+      }
+      res.status(502).json({
+        detail: `Session refresh failed: ${(err as Error).message || 'Unable to rotate Google cookies.'}`,
       });
     }
   });
@@ -1644,6 +1701,23 @@ async function createServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  let keepAliveInFlight = false;
+  const keepAliveInterval = setInterval(async () => {
+    if (keepAliveInFlight) return;
+    keepAliveInFlight = true;
+    try {
+      const active = await getActiveCookies();
+      if (!active || active.source !== 'admin_store') return;
+      const rotation = await rotateGoogleSessionCookies(toCookieInput(active));
+      await persistRotatedIfNeeded(active, rotation.rotatedCookies, true);
+    } catch {
+      // Background refresh failure is non-fatal; user can re-paste in Cookie Admin
+    } finally {
+      keepAliveInFlight = false;
+    }
+  }, 8 * 60 * 1000);
+  keepAliveInterval.unref();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gemini Gateway server running on http://0.0.0.0:${PORT}`);

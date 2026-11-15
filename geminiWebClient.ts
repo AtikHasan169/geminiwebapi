@@ -756,13 +756,52 @@ function getRotatedCredentials(
   const nextPsid = ctx.cookies.get('__Secure-1PSID') || input.psid || '';
   const nextPsidts = ctx.cookies.get('__Secure-1PSIDTS') || input.psidts || '';
   const nextHeader = formatCookieHeader(ctx.cookies);
+  const prevHeader = formatCookieHeader(buildCookieJarFromInput(input));
   if (
     (nextPsid && nextPsid !== (input.psid || '')) ||
-    (nextPsidts && nextPsidts !== (input.psidts || ''))
+    (nextPsidts && nextPsidts !== (input.psidts || '')) ||
+    (Boolean(input.cookieHeader) && nextHeader !== prevHeader)
   ) {
     return { psid: nextPsid, psidts: nextPsidts, cookieHeader: nextHeader };
   }
   return undefined;
+}
+
+export async function rotateGoogleSessionCookies(input: CookieCredentialsInput): Promise<{
+  rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
+}> {
+  const jar = buildCookieJarFromInput(input);
+  if (!jar.get('__Secure-1PSID')) {
+    throw new GeminiWebError(
+      'Missing __Secure-1PSID in stored Google cookies.',
+      400,
+      'COOKIES_INVALID',
+    );
+  }
+
+  // Proactively call RotateCookies before verifying SNlM0e on /app
+  await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
+    method: 'POST',
+    jar,
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'https://accounts.google.com',
+    },
+    body: '[000,"-0000000000000000000"]',
+    timeoutMs: 15_000,
+  }).catch(() => {});
+
+  const refreshedInput: CookieCredentialsInput = {
+    cookieHeader: input.cookieHeader ? formatCookieHeader(jar) : undefined,
+    psid: jar.get('__Secure-1PSID') || input.psid,
+    psidts: jar.get('__Secure-1PSIDTS') || input.psidts,
+    authUser: input.authUser,
+  };
+
+  const ctx = await initSessionFromCredentials(refreshedInput);
+  return {
+    rotatedCookies: getRotatedCredentials(ctx, input),
+  };
 }
 
 export async function discoverGeminiAccountModels(input: CookieCredentialsInput): Promise<{

@@ -806,15 +806,15 @@ export function PlaygroundView({
   return (
     <div className="space-y-4">
       {/* Top Request Controls Bar */}
-      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
+      <section className="rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 dark:border-slate-800 dark:bg-[#111827]">
+        <div className="mb-3 flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+          <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1 dark:bg-[#090D16]">
             {PRESET_LABELS.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => applyPreset(item.id)}
-                className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:min-h-0 ${
                   preset === item.id
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1E293B] dark:text-white'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -825,14 +825,16 @@ export function PlaygroundView({
             ))}
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-            <span>{liveDiscovered ? 'Live Account Registry' : 'Default Model Aliases'}</span>
-            <span aria-hidden="true">·</span>
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 sm:justify-end dark:text-slate-400">
+            <div className="flex items-center gap-2">
+              <span>{liveDiscovered ? 'Live Account Registry' : 'Default Model Aliases'}</span>
+              <span aria-hidden="true">·</span>
+            </div>
             <button
               type="button"
               onClick={onRefreshModels}
               disabled={loadingModels}
-              className="inline-flex items-center gap-1 font-medium text-slate-700 hover:text-emerald-600 disabled:opacity-50 dark:text-slate-300 dark:hover:text-emerald-400"
+              className="inline-flex min-h-[36px] items-center gap-1 font-medium text-slate-700 hover:text-emerald-600 disabled:opacity-50 sm:min-h-0 dark:text-slate-300 dark:hover:text-emerald-400"
             >
               <RefreshCw className={`h-3 w-3 ${loadingModels ? 'animate-spin' : ''}`} />
               <span>Sync Models</span>
@@ -841,12 +843,12 @@ export function PlaygroundView({
         </div>
 
         <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
-          <div className="flex flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16]">
+          <div className="flex min-w-0 flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16]">
             <select
               aria-label="HTTP Method"
               value={method}
               onChange={(e) => setMethod(e.target.value as 'GET' | 'POST')}
-              className="border-r border-slate-200 bg-slate-100 px-3 py-2 font-mono text-xs font-semibold text-emerald-700 outline-none dark:border-slate-700 dark:bg-[#111827] dark:text-emerald-400"
+              className="min-h-[44px] border-r border-slate-200 bg-slate-100 px-3 py-2 font-mono text-xs font-semibold text-emerald-700 outline-none sm:min-h-0 dark:border-slate-700 dark:bg-[#111827] dark:text-emerald-400"
             >
               <option value="POST">POST</option>
               <option value="GET">GET</option>
@@ -857,11 +859,11 @@ export function PlaygroundView({
               value={path}
               onChange={(e) => setPath(e.target.value)}
               placeholder="/v1/chat/completions"
-              className="w-full bg-transparent px-3 py-2 font-mono text-xs text-slate-900 outline-none dark:text-slate-100"
+              className="min-h-[44px] w-full min-w-0 bg-transparent px-3 py-2 font-mono text-xs text-slate-900 outline-none sm:min-h-0 dark:text-slate-100"
             />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             {authState.authRequired && !authState.authenticated && (
               <input
                 type="password"
@@ -869,7 +871,7 @@ export function PlaygroundView({
                 value={apiKeyInput}
                 onChange={(e) => handleApiKeyUpdate(e.target.value)}
                 placeholder="APP_PASSWORD / API Key"
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 sm:w-48 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 sm:min-h-0 sm:w-48 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
               />
             )}
 
@@ -877,7 +879,7 @@ export function PlaygroundView({
               type="button"
               onClick={() => void handleSendRequest()}
               disabled={running}
-              className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-700 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-600 dark:hover:bg-emerald-500"
+              className="inline-flex min-h-[44px] w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-700 px-5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-0 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
             >
               <Play className="h-3.5 w-3.5" />
               <span>{running ? 'Sending...' : 'Send Request'}</span>
@@ -889,9 +891,9 @@ export function PlaygroundView({
       {/* Split Postman Request / Response Workbench */}
       <div className="grid grid-cols-1 items-stretch gap-5 lg:grid-cols-[minmax(420px,49%)_1fr]">
         {/* Left Pane: Request Builder */}
-        <section className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-1">
+        <section className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2.5 sm:px-4 dark:border-slate-800">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto">
               {(
                 [
                   ['body', 'Body'],
@@ -904,7 +906,7 @@ export function PlaygroundView({
                   key={tabKey}
                   type="button"
                   onClick={() => setReqTab(tabKey)}
-                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors sm:min-h-0 ${
                     reqTab === tabKey
                       ? 'bg-slate-100 text-slate-950 dark:bg-[#1E293B] dark:text-white'
                       : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -922,7 +924,7 @@ export function PlaygroundView({
             )}
           </div>
 
-          <div className="flex-1 p-4">
+          <div className="flex-1 p-3.5 sm:p-4">
             {reqTab === 'body' && bodyMode === 'none' && (
               <div className="py-12 text-center text-xs text-slate-500 dark:text-slate-400">
                 <code className="font-mono">{method}</code> requests do not send a request body. Edit headers or click{' '}
@@ -1050,7 +1052,7 @@ export function PlaygroundView({
                   </div>
 
                   {images.length > 0 && (
-                    <div className="grid grid-cols-3 gap-2 pt-1">
+                    <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-3">
                       {images.map((img, idx) => (
                         <div
                           key={img.id}
@@ -1067,9 +1069,9 @@ export function PlaygroundView({
                               type="button"
                               onClick={() => removeImage(img.id)}
                               aria-label={`Remove ${img.name}`}
-                              className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded bg-slate-950/80 text-white hover:bg-red-600"
+                              className="absolute top-1 right-1 flex h-7 w-7 items-center justify-center rounded bg-slate-950/80 text-white hover:bg-red-600 sm:h-5 sm:w-5"
                             >
-                              <X className="h-3 w-3" />
+                              <X className="h-3.5 w-3.5 sm:h-3 sm:w-3" />
                             </button>
                           </div>
                           <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
@@ -1185,7 +1187,7 @@ export function PlaygroundView({
                 ) : (
                   <div className="space-y-2">
                     {headers.map((row) => (
-                      <div key={row.id} className="flex items-center gap-2">
+                      <div key={row.id} className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
                         <input
                           type="checkbox"
                           checked={row.enabled}
@@ -1195,7 +1197,7 @@ export function PlaygroundView({
                             )
                           }
                           aria-label={`Enable header ${row.key}`}
-                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600"
+                          className="h-4 w-4 shrink-0 rounded border-slate-300 text-emerald-600 sm:h-3.5 sm:w-3.5"
                         />
                         <input
                           type="text"
@@ -1206,7 +1208,7 @@ export function PlaygroundView({
                             )
                           }
                           placeholder="Header name"
-                          className="w-2/5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                          className="min-h-[40px] min-w-[120px] flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 sm:min-h-0 sm:w-2/5 sm:flex-none dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                         <input
                           type="text"
@@ -1217,13 +1219,13 @@ export function PlaygroundView({
                             )
                           }
                           placeholder="Value"
-                          className="flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                          className="min-h-[40px] min-w-[140px] flex-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                         <button
                           type="button"
                           onClick={() => setHeaders((prev) => prev.filter((h) => h.id !== row.id))}
                           aria-label={`Delete header ${row.key}`}
-                          className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-red-500 dark:hover:bg-slate-800"
+                          className="flex min-h-[40px] min-w-[40px] shrink-0 items-center justify-center rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-red-500 sm:min-h-0 sm:min-w-0 dark:hover:bg-slate-800"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1326,9 +1328,9 @@ export function PlaygroundView({
         </section>
 
         {/* Right Pane: Response Inspector */}
-        <section className="flex flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
-            <div className="flex items-center gap-1">
+        <section className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-[#111827]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-3.5 py-2.5 sm:px-4 dark:border-slate-800">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto">
               {(
                 [
                   ['pretty', 'Pretty'],
@@ -1340,7 +1342,7 @@ export function PlaygroundView({
                   key={tabKey}
                   type="button"
                   onClick={() => setRespTab(tabKey)}
-                  className={`whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                  className={`min-h-[38px] shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors sm:min-h-0 ${
                     respTab === tabKey
                       ? 'bg-slate-100 text-slate-950 dark:bg-[#1E293B] dark:text-white'
                       : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -1375,7 +1377,7 @@ export function PlaygroundView({
                   <button
                     type="button"
                     onClick={() => void copyText('resp', response.prettyText || response.rawText)}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-sans text-[11px] font-semibold text-slate-700 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
                   >
                     {copiedKey === 'resp' ? (
                       <Check className="h-3 w-3 text-emerald-500" />
@@ -1391,7 +1393,7 @@ export function PlaygroundView({
             </div>
           </div>
 
-          <div className="flex-1 p-4">
+          <div className="flex-1 p-3.5 sm:p-4">
             {clientError && (
               <div
                 role="alert"

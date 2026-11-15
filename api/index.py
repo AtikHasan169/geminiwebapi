@@ -256,6 +256,11 @@ async def update_cookies(
     except GenerationServiceError as exc:
         clear_cookies()
         await reset_persistent_client()
+        if exc.status_code in (401, 403):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": exc.message, "code": "GOOGLE_COOKIES_INVALID"},
+            )
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     logger.info("Validated and saved encrypted runtime Google session cookies.")

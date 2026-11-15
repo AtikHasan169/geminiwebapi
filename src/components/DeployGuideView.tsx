@@ -141,14 +141,14 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
           <div className="p-6 text-sm text-red-600 dark:text-red-400">{error}</div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr]">
-            <div className="border-b border-slate-200 p-3 lg:border-r lg:border-b-0 dark:border-slate-800">
+            <div className="min-w-0 border-b border-slate-200 p-3 lg:border-r lg:border-b-0 dark:border-slate-800">
               <div className="flex flex-row gap-1 overflow-x-auto lg:flex-col">
                 {files.map((file) => (
                   <button
                     key={file.path}
                     type="button"
                     onClick={() => setSelectedPath(file.path)}
-                    className={`whitespace-nowrap rounded-lg px-3 py-2 text-left font-mono text-xs transition-colors ${
+                    className={`min-h-[38px] whitespace-nowrap rounded-lg px-3 py-2 text-left font-mono text-xs transition-colors sm:min-h-0 ${
                       selectedPath === file.path
                         ? 'bg-emerald-700 font-semibold text-white dark:bg-emerald-600'
                         : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -159,7 +159,7 @@ export function DeployGuideView({ adminToken }: DeployGuideViewProps) {
                 ))}
               </div>
             </div>
-            <div className="overflow-hidden p-4">
+            <div className="min-w-0 overflow-hidden p-4">
               {currentFile && (
                 <pre className="max-h-[520px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
                   {currentFile.content}
