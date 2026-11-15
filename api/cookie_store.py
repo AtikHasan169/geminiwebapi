@@ -7,7 +7,7 @@ import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Optional
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -19,7 +19,7 @@ _EPHEMERAL_KEY_MATERIAL = secrets.token_hex(32)
 _SALT = b"gemini-gateway-cookie-store-v1"
 
 # In-memory cache of runtime cookies saved via Cookie Admin
-_memory_store: dict[str, Any] | None = None
+_memory_store: Optional[Dict[str, Any]] = None
 
 
 def clean_single_cookie_value(raw_val: str, cookie_name: str = "") -> str:
@@ -33,12 +33,12 @@ def clean_single_cookie_value(raw_val: str, cookie_name: str = "") -> str:
     return val
 
 
-def parse_cookie_header(raw_header: str) -> dict[str, str]:
+def parse_cookie_header(raw_header: str) -> Dict[str, str]:
     text = (raw_header or "").strip()
     if not text:
         return {}
 
-    cookies: dict[str, str] = {}
+    cookies: Dict[str, str] = {}
 
     # 1. Support JSON array (Cookie-Editor / EditThisCookie export) or JSON dict
     if (text.startswith("[") and text.endswith("]")) or (
@@ -72,12 +72,10 @@ def parse_cookie_header(raw_header: str) -> dict[str, str]:
                 continue
             cols = [c.strip() for c in line_str.split("\t")]
             if len(cols) >= 7 and ("google" in cols[0].lower() or cols[0].startswith(".")):
-                # Netscape format: domain, flag, path, secure, expiration, name, value
                 if cols[5] and cols[6]:
                     cookies[cols[5]] = cols[6]
                     continue
             if len(cols) >= 2 and "=" not in cols[0]:
-                # DevTools table format: Name \t Value \t Domain ...
                 name, val = cols[0], cols[1]
                 if name and val and not name.lower().startswith("name"):
                     cookies[name] = val
@@ -102,11 +100,11 @@ def parse_cookie_header(raw_header: str) -> dict[str, str]:
     return cookies
 
 
-def format_cookie_header(cookies: dict[str, str]) -> str:
+def format_cookie_header(cookies: Dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in cookies.items() if k and v)
 
 
-def sanitize_auth_user(auth_user: str | None) -> str:
+def sanitize_auth_user(auth_user: Optional[str]) -> str:
     cleaned = (auth_user or "").strip()
     m = re.search(r"/u/(\d+)", cleaned)
     if m:
@@ -177,7 +175,7 @@ def _decrypt_bytes(token: bytes) -> bytes:
     raise ValueError("Cannot decrypt Fernet token without cryptography package.")
 
 
-def _normalize_record(data: dict[str, Any]) -> dict[str, Any] | None:
+def _normalize_record(data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     raw_header = str(data.get("cookie_header") or "").strip()
     mode = str(data.get("mode") or ("header" if raw_header else "pair")).strip()
     if mode not in {"header", "pair"}:
@@ -215,7 +213,7 @@ def _normalize_record(data: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _load_from_disk() -> dict[str, Any] | None:
+def _load_from_disk() -> Optional[Dict[str, Any]]:
     store_path = _get_store_path()
     if not store_path.is_file():
         return None
@@ -234,17 +232,16 @@ def save_cookies(
     secure_1psid: str = "",
     secure_1psidts: str = "",
     cookie_header: str = "",
-    mode: str | None = None,
+    mode: Optional[str] = None,
     auth_user: str = "",
-    updated_at: str | None = None,
-    last_refreshed_at: str | None = None,
-) -> dict[str, Any]:
+    updated_at: Optional[str] = None,
+    last_refreshed_at: Optional[str] = None,
+) -> Dict[str, Any]:
     global _memory_store
     raw_header = (cookie_header or "").strip()
     psid = clean_single_cookie_value(secure_1psid, "__Secure-1PSID")
     psidts = clean_single_cookie_value(secure_1psidts, "__Secure-1PSIDTS")
 
-    # Auto-detect if user pasted a full cookie header or JSON export into the 1PSID box
     if not raw_header and (";" in psid or "\t" in psid or psid.startswith(("[", "{"))):
         raw_header = psid
         mode = "header"
@@ -289,7 +286,6 @@ def save_cookies(
         except OSError:
             pass
     except OSError:
-        # Even if filesystem is read-only, retain in-memory store for current worker
         pass
 
     _memory_store = record
@@ -339,7 +335,7 @@ def _get_env_auth_user() -> str:
     return ""
 
 
-def get_active_cookies() -> dict[str, Any] | None:
+def get_active_cookies() -> Optional[Dict[str, Any]]:
     global _memory_store
     if _memory_store is None:
         _memory_store = _load_from_disk()
@@ -394,7 +390,7 @@ def has_env_fallback_cookies() -> bool:
     return bool(_get_env_psid())
 
 
-def get_cookie_status() -> dict[str, Any]:
+def get_cookie_status() -> Dict[str, Any]:
     """Return masked status only; never expose raw cookie strings."""
     is_vercel = bool(os.getenv("VERCEL"))
     runtime_name = "vercel" if is_vercel else "python"

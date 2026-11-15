@@ -3,6 +3,7 @@ import hmac
 import os
 import secrets
 import time
+from typing import Optional
 from fastapi import HTTPException, Request, Response, status
 
 SESSION_COOKIE_NAME = "gateway_session"
@@ -38,7 +39,6 @@ def _get_signing_key() -> bytes:
         return explicit.encode("utf-8")
     pwd = get_app_password()
     if pwd:
-        # Derive a deterministic signing key from APP_PASSWORD across workers/restarts
         return hmac.new(pwd.encode("utf-8"), b"gemini-gateway-session-key", hashlib.sha256).digest()
     return _EPHEMERAL_SECRET.encode("utf-8")
 
@@ -51,7 +51,7 @@ def create_session_token() -> str:
     return f"{payload}.{sig}"
 
 
-def verify_session_token(token: str | None) -> bool:
+def verify_session_token(token: Optional[str]) -> bool:
     if not token:
         return False
     parts = token.split(".")
@@ -80,7 +80,7 @@ def verify_password(candidate: str) -> bool:
     )
 
 
-def _extract_admin_token(request: Request) -> str | None:
+def _extract_admin_token(request: Request) -> Optional[str]:
     header_token = request.headers.get("x-admin-token", "").strip()
     if header_token:
         return header_token

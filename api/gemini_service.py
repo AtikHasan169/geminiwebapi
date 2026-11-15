@@ -5,18 +5,35 @@ import os
 import random
 import re
 import ssl
+import sys
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
-from api.cookie_store import (
-    format_cookie_header,
-    get_active_cookies,
-    parse_cookie_header,
-    sanitize_auth_user,
-    save_cookies,
-)
+_API_DIR = str(Path(__file__).resolve().parent)
+_ROOT_DIR = str(Path(__file__).resolve().parent.parent)
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+if _API_DIR not in sys.path:
+    sys.path.insert(0, _API_DIR)
+
+try:
+    from api.cookie_store import (
+        format_cookie_header,
+        get_active_cookies,
+        parse_cookie_header,
+        sanitize_auth_user,
+        save_cookies,
+    )
+except ImportError:
+    from cookie_store import (  # type: ignore[no-redef]
+        format_cookie_header,
+        get_active_cookies,
+        parse_cookie_header,
+        sanitize_auth_user,
+        save_cookies,
+    )
 
 DEFAULT_LANGUAGE = "en"
 DEFAULT_PUSH_ID = "feeds/mcudyrk2a4khkz"
@@ -54,7 +71,7 @@ def clean_response_text(raw: str) -> str:
     return text.strip()
 
 
-def extract_valid_json(text: str) -> str | None:
+def extract_valid_json(text: str) -> Optional[str]:
     trimmed = text.strip()
     if not trimmed:
         return None
@@ -93,10 +110,10 @@ def _classify_category(name: str) -> str:
 
 
 def _build_public_models_from_client(
-    discovered: list[dict[str, Any]] | None = None,
-) -> list[dict[str, Any]]:
-    seen: set[str] = {"gemini-auto"}
-    result: list[dict[str, Any]] = [
+    discovered: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    seen: Set[str] = {"gemini-auto"}
+    result: List[Dict[str, Any]] = [
         {
             "id": "gemini-auto",
             "displayName": "Gemini Auto (Account Default)",
@@ -174,7 +191,7 @@ def _build_public_models_from_client(
     return result
 
 
-def _merge_set_cookie_headers(jar: dict[str, str], headers: list[tuple[str, str]]) -> None:
+def _merge_set_cookie_headers(jar: Dict[str, str], headers: List[Tuple[str, str]]) -> None:
     for hdr_name, hdr_val in headers:
         if hdr_name.lower() != "set-cookie" or not hdr_val:
             continue
@@ -191,14 +208,14 @@ def _merge_set_cookie_headers(jar: dict[str, str], headers: list[tuple[str, str]
 def _https_request_sync(
     url: str,
     method: str,
-    jar: dict[str, str],
-    headers: dict[str, str] | None = None,
-    body: bytes | str | None = None,
+    jar: Dict[str, str],
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[Union[bytes, str]] = None,
     timeout: int = 30,
     max_redirects: int = 6,
-) -> tuple[int, list[tuple[str, str]], str, str]:
+) -> Tuple[int, List[Tuple[str, str]], str, str]:
     current_url = url
-    body_bytes: bytes | None = None
+    body_bytes: Optional[bytes] = None
     if isinstance(body, str):
         body_bytes = body.encode("utf-8")
     elif isinstance(body, bytes):
@@ -214,7 +231,7 @@ def _https_request_sync(
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        req_headers: dict[str, str] = {
+        req_headers: Dict[str, str] = {
             "User-Agent": USER_AGENT,
             "Accept": "*/*",
             "Accept-Language": "en-US,en;q=0.9",
@@ -262,13 +279,13 @@ def _https_request_sync(
     return 508, [], "", current_url
 
 
-def _extract_regex(text: str, pattern: str) -> str | None:
+def _extract_regex(text: str, pattern: str) -> Optional[str]:
     m = re.search(pattern, text)
     return m.group(1) if m and m.group(1) else None
 
 
-def _build_jar_from_active(active: dict[str, Any]) -> dict[str, str]:
-    jar: dict[str, str] = {}
+def _build_jar_from_active(active: Dict[str, Any]) -> Dict[str, str]:
+    jar: Dict[str, str] = {}
     if active.get("cookie_header"):
         jar.update(parse_cookie_header(str(active["cookie_header"])))
     if active.get("secure_1psid"):
@@ -280,14 +297,14 @@ def _build_jar_from_active(active: dict[str, Any]) -> dict[str, str]:
     return jar
 
 
-def _extract_snlm0e(html: str) -> str | None:
+def _extract_snlm0e(html: str) -> Optional[str]:
     return (
         _extract_regex(html, r'"SNlM0e"\s*:\s*"([^"]+)"')
         or _extract_regex(html, r"'SNlM0e'\s*:\s*'([^']+)'")
     )
 
 
-def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
+def _init_session_sync(active: Dict[str, Any]) -> Dict[str, Any]:
     jar = _build_jar_from_active(active)
     if not jar.get("__Secure-1PSID"):
         raise GenerationServiceError(
@@ -305,7 +322,7 @@ def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
         "Upgrade-Insecure-Requests": "1",
     }
 
-    def fetch_app_page(slot: str) -> tuple[int, str, str]:
+    def fetch_app_page(slot: str) -> Tuple[int, str, str]:
         prefix = f"/u/{slot}" if slot else ""
         url = f"https://gemini.google.com{prefix}/app"
         status_code, _, body, final_url = _https_request_sync(
@@ -324,7 +341,6 @@ def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
     access_token = _extract_snlm0e(body)
 
     if not access_token:
-        # Attempt RotateCookies recovery
         try:
             _https_request_sync(
                 "https://accounts.google.com/RotateCookies",
@@ -343,7 +359,6 @@ def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
         status_code, body, final_url = fetch_app_page(auth_user)
         access_token = _extract_snlm0e(body)
 
-    # If auth_user wasn't explicitly set and /app didn't return SNlM0e, probe multi-account slots /u/0, /u/1, /u/2
     if not access_token and not auth_user:
         for candidate_slot in ("0", "1", "2"):
             try:
@@ -365,7 +380,6 @@ def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
             code="AUTH_ERROR",
         )
 
-    # Detect redirected /u/<N>/ slot if present in final_url
     slot_match = re.search(r"/u/(\d+)/", final_url)
     if slot_match and not auth_user:
         auth_user = slot_match.group(1)
@@ -384,8 +398,8 @@ def _init_session_sync(active: dict[str, Any]) -> dict[str, Any]:
 
 
 def _persist_rotated_cookies(
-    active: dict[str, Any] | None,
-    jar: dict[str, str] | None,
+    active: Optional[Dict[str, Any]],
+    jar: Optional[Dict[str, str]],
     detected_auth_user: str = "",
     force_timestamp_update: bool = False,
 ) -> bool:
@@ -427,12 +441,12 @@ def _persist_rotated_cookies(
     return rotated
 
 
-def _parse_streaming_frames(raw_text: str) -> list[Any]:
+def _parse_streaming_frames(raw_text: str) -> List[Any]:
     buf = raw_text
     if buf.startswith(")]}'"):
         buf = buf[4:].lstrip()
 
-    frames: list[Any] = []
+    frames: List[Any] = []
     pos = 0
     n = len(buf)
 
@@ -475,7 +489,7 @@ def _parse_streaming_frames(raw_text: str) -> list[Any]:
         whole = json.loads(trimmed)
         return whole if isinstance(whole, list) else [whole]
     except Exception:
-        collected: list[Any] = []
+        collected: List[Any] = []
         for line in trimmed.splitlines():
             l_str = line.strip()
             if not l_str:
@@ -491,7 +505,7 @@ def _parse_streaming_frames(raw_text: str) -> list[Any]:
         return collected
 
 
-def _compute_capacity(tier_flags: list[Any], cap_flags: list[Any]) -> tuple[int, int]:
+def _compute_capacity(tier_flags: List[Any], cap_flags: List[Any]) -> Tuple[int, int]:
     if 21 in tier_flags:
         return 1, 13
     if 22 in tier_flags:
@@ -505,7 +519,7 @@ def _compute_capacity(tier_flags: list[Any], cap_flags: list[Any]) -> tuple[int,
     return 1, 12
 
 
-def _parse_models_from_batch_exec(raw_text: str) -> tuple[int | None, list[dict[str, Any]]]:
+def _parse_models_from_batch_exec(raw_text: str) -> Tuple[Optional[int], List[Dict[str, Any]]]:
     frames = _parse_streaming_frames(raw_text)
     for part in frames:
         if not isinstance(part, list) or len(part) < 3:
@@ -526,7 +540,7 @@ def _parse_models_from_batch_exec(raw_text: str) -> tuple[int | None, list[dict[
         capacity, capacity_field = _compute_capacity(tier_flags, cap_flags)
         unauth = status_code == 1016
 
-        models: list[dict[str, Any]] = []
+        models: List[Dict[str, Any]] = []
         for item in models_raw:
             if not isinstance(item, list) or not item or not isinstance(item[0], str) or not item[0]:
                 continue
@@ -553,7 +567,7 @@ def _parse_models_from_batch_exec(raw_text: str) -> tuple[int | None, list[dict[
                 else (item[9] if len(item) > 9 and isinstance(item[9], int) else 1)
             )
 
-            aliases: set[str] = {model_id.lower()}
+            aliases: Set[str] = {model_id.lower()}
             ver_match = re.search(r"\b(\d+)(?:\.\d+)?\b", disp_name)
             major_ver = ver_match.group(1) if ver_match else None
             primary_name = f"gemini-{model_id}"
@@ -562,7 +576,7 @@ def _parse_models_from_batch_exec(raw_text: str) -> tuple[int | None, list[dict[
                 slug = re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9.]+", "-", cat_name.lower()))
                 aliases.update({cat_name.lower(), slug, f"gemini-{slug}"})
                 if major_ver:
-                    aliases.add(f"gemini-{major_ver}-{slug}")
+                    aliases.add(f"gemini-{major_ver}-${slug}")
                 primary_name = f"gemini-{slug}"
 
             if disp_name:
@@ -589,13 +603,13 @@ def _parse_models_from_batch_exec(raw_text: str) -> tuple[int | None, list[dict[
     return None, []
 
 
-def _batch_execute_sync(ctx: dict[str, Any], rpcid: str, payload_json_str: str) -> str:
+def _batch_execute_sync(ctx: Dict[str, Any], rpcid: str, payload_json_str: str) -> str:
     reqid = int(ctx["req_id"])
     ctx["req_id"] = reqid + 100_000
     auth_user = str(ctx.get("auth_user") or "")
     prefix = f"/u/{auth_user}" if auth_user else ""
 
-    params: dict[str, str] = {
+    params: Dict[str, str] = {
         "rpcids": rpcid,
         "hl": str(ctx.get("language") or DEFAULT_LANGUAGE),
         "_reqid": str(reqid),
@@ -656,7 +670,7 @@ async def reset_persistent_client() -> None:
     return None
 
 
-async def refresh_cookies_session() -> dict[str, Any]:
+async def refresh_cookies_session() -> Dict[str, Any]:
     active = get_active_cookies()
     if active is None:
         raise GenerationServiceError(
@@ -665,7 +679,7 @@ async def refresh_cookies_session() -> dict[str, Any]:
             code="COOKIES_MISSING",
         )
 
-    def _run_refresh() -> dict[str, Any]:
+    def _run_refresh() -> Dict[str, Any]:
         jar = _build_jar_from_active(active)
         try:
             _https_request_sync(
@@ -702,14 +716,14 @@ async def refresh_cookies_session() -> dict[str, Any]:
     return await asyncio.to_thread(_run_refresh)
 
 
-async def discover_models() -> tuple[list[dict[str, Any]], bool]:
+async def discover_models() -> Tuple[List[Dict[str, Any]], bool]:
     active = get_active_cookies()
     if active is None:
         return _build_public_models_from_client(None), False
 
-    def _run_discover() -> tuple[list[dict[str, Any]], bool]:
+    def _run_discover() -> Tuple[List[Dict[str, Any]], bool]:
         ctx = _init_session_sync(active)
-        raw_models: list[dict[str, Any]] = []
+        raw_models: List[Dict[str, Any]] = []
         try:
             batch_body = _batch_execute_sync(ctx, "otAQ7b", "[]")
             account_status, raw_models = _parse_models_from_batch_exec(batch_body)
@@ -728,7 +742,6 @@ async def discover_models() -> tuple[list[dict[str, Any]], bool]:
         except GenerationServiceError:
             raise
         except Exception:
-            # Session is authenticated (SNlM0e verified); fall back to standard model aliases if otAQ7b fails
             raw_models = []
 
         _persist_rotated_cookies(
@@ -743,10 +756,10 @@ async def discover_models() -> tuple[list[dict[str, Any]], bool]:
 
 
 def _select_target_model(
-    models: list[dict[str, Any]],
+    models: List[Dict[str, Any]],
     requested_model: str,
     requested_thinking: bool,
-) -> tuple[dict[str, Any] | None, str, bool]:
+) -> Tuple[Optional[Dict[str, Any]], str, bool]:
     req_raw = (requested_model or "gemini-auto").strip().lower()
     extended_thinking = requested_thinking or ("thinking" in req_raw)
     available = [m for m in models if m.get("isAvailable", True)]
@@ -794,7 +807,7 @@ def _select_target_model(
         first = available[0] if available else None
         return first, str(first["modelName"]) if first else "gemini-flash", extended_thinking
 
-    norm = req_raw.removesuffix("-thinking")
+    norm = req_raw[:-9] if req_raw.endswith("-thinking") else req_raw
     for m in available:
         m_name = str(m.get("modelName", "")).lower()
         aliases = [str(a).lower() for a in m.get("aliases", [])]
@@ -810,10 +823,10 @@ def _select_target_model(
 
 
 def _build_model_header(
-    model: dict[str, Any],
+    model: Dict[str, Any],
     client_session_id: str,
     extended_thinking: bool,
-) -> dict[str, str]:
+) -> Dict[str, str]:
     cap = model.get("capacity", 1)
     cap_field = model.get("capacityField", 12)
     model_num = model.get("modelNumber", 1)
@@ -830,7 +843,7 @@ def _build_model_header(
     }
 
 
-def _upload_image_sync(ctx: dict[str, Any], file_path: Path) -> tuple[str, str]:
+def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str]:
     ext = file_path.suffix.lower()
     mime = (
         "image/png"
@@ -874,10 +887,10 @@ def _upload_image_sync(ctx: dict[str, Any], file_path: Path) -> tuple[str, str]:
 
 def _execute_single_turn_sync(
     prompt: str,
-    file_paths: list[Path],
+    file_paths: List[Path],
     requested_model: str,
     extended_thinking: bool,
-) -> tuple[str, str]:
+) -> Tuple[str, str]:
     active = get_active_cookies()
     if active is None:
         raise GenerationServiceError(
@@ -887,7 +900,7 @@ def _execute_single_turn_sync(
         )
 
     ctx = _init_session_sync(active)
-    raw_models: list[dict[str, Any]] = []
+    raw_models: List[Dict[str, Any]] = []
     try:
         batch_body = _batch_execute_sync(ctx, "otAQ7b", "[]")
         account_status, raw_models = _parse_models_from_batch_exec(batch_body)
@@ -912,19 +925,19 @@ def _execute_single_turn_sync(
         raw_models, requested_model, extended_thinking
     )
 
-    req_file_data: list[Any] | None = None
+    req_file_data: Optional[List[Any]] = None
     if file_paths:
         uploaded = [_upload_image_sync(ctx, p) for p in file_paths]
         req_file_data = [[[url], fname] for url, fname in uploaded]
 
-    cid: str | None = None
+    cid: Optional[str] = None
     try:
         reqid = int(ctx["req_id"])
         ctx["req_id"] = reqid + 100_000
         auth_user = str(ctx.get("auth_user") or "")
         prefix = f"/u/{auth_user}" if auth_user else ""
 
-        params: dict[str, str] = {
+        params: Dict[str, str] = {
             "hl": str(ctx.get("language") or DEFAULT_LANGUAGE),
             "_reqid": str(reqid),
             "rt": "c",
@@ -941,7 +954,7 @@ def _execute_single_turn_sync(
         )
 
         uuid_upper = str(uuid.uuid4()).upper()
-        inner_req_list: list[Any] = [None] * 81
+        inner_req_list: List[Any] = [None] * 81
         inner_req_list[0] = [prompt, 0, None, req_file_data, None, None, 0]
         inner_req_list[1] = [str(ctx.get("language") or DEFAULT_LANGUAGE)]
         inner_req_list[2] = DEFAULT_METADATA
@@ -954,7 +967,7 @@ def _execute_single_turn_sync(
         inner_req_list[27] = 1
         inner_req_list[30] = [4]
         inner_req_list[41] = [1]
-        inner_req_list[45] = 1  # temporary=1
+        inner_req_list[45] = 1
         inner_req_list[53] = 0
         inner_req_list[59] = uuid_upper
         inner_req_list[61] = []
@@ -1133,12 +1146,12 @@ def _max_retries() -> int:
 
 async def run_stateless_generate(
     prompt: str,
-    file_paths: list[Path],
+    file_paths: List[Path],
     requested_model: str = "gemini-auto",
     extended_thinking: bool = False,
     json_mode: bool = False,
     json_schema: Any = None,
-) -> tuple[str, str]:
+) -> Tuple[str, str]:
     effective_prompt = prompt
     if json_mode:
         schema_note = (
@@ -1152,7 +1165,7 @@ async def run_stateless_generate(
         )
 
     retries = _max_retries()
-    last_exc: GenerationServiceError | None = None
+    last_exc: Optional[GenerationServiceError] = None
     text = ""
     model_label = requested_model
 

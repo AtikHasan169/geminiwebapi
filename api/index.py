@@ -10,37 +10,60 @@ import time
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any, Dict, List, Optional, Tuple
 
+_API_DIR = str(Path(__file__).resolve().parent)
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
-if _PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, _PROJECT_ROOT)
+for _p in (_PROJECT_ROOT, _API_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from api.auth import (
-    clear_session_cookie,
-    create_session_token,
-    is_auth_required,
-    is_request_authenticated,
-    require_admin_auth,
-    require_api_or_admin_auth,
-    set_session_cookie,
-    verify_password,
-)
-from api.cookie_store import clear_cookies, get_cookie_status, save_cookies
-from api.gemini_service import (
-    GenerationServiceError,
-    discover_models,
-    refresh_cookies_session,
-    reset_persistent_client,
-    run_stateless_generate,
-)
+try:
+    from api.auth import (
+        clear_session_cookie,
+        create_session_token,
+        is_auth_required,
+        is_request_authenticated,
+        require_admin_auth,
+        require_api_or_admin_auth,
+        set_session_cookie,
+        verify_password,
+    )
+    from api.cookie_store import clear_cookies, get_cookie_status, save_cookies
+    from api.gemini_service import (
+        GenerationServiceError,
+        _build_public_models_from_client,
+        discover_models,
+        refresh_cookies_session,
+        reset_persistent_client,
+        run_stateless_generate,
+    )
+except ImportError:
+    from auth import (  # type: ignore[no-redef]
+        clear_session_cookie,
+        create_session_token,
+        is_auth_required,
+        is_request_authenticated,
+        require_admin_auth,
+        require_api_or_admin_auth,
+        set_session_cookie,
+        verify_password,
+    )
+    from cookie_store import clear_cookies, get_cookie_status, save_cookies  # type: ignore[no-redef]
+    from gemini_service import (  # type: ignore[no-redef]
+        GenerationServiceError,
+        _build_public_models_from_client,
+        discover_models,
+        refresh_cookies_session,
+        reset_persistent_client,
+        run_stateless_generate,
+    )
 
 load_dotenv()
 
@@ -69,7 +92,7 @@ class LoginRequest(BaseModel):
 
 
 class CookieUpdateRequest(BaseModel):
-    mode: str | None = None
+    mode: Optional[str] = None
     cookie_header: str = ""
     secure_1psid: str = ""
     secure_1psidts: str = ""
@@ -78,10 +101,10 @@ class CookieUpdateRequest(BaseModel):
 
 class ChatCompletionRequest(BaseModel):
     model: str = "gemini-auto"
-    messages: list[dict[str, Any]]
+    messages: List[Dict[str, Any]]
     stream: bool = False
-    response_format: dict[str, Any] | None = None
-    reasoning_effort: str | None = None
+    response_format: Optional[Dict[str, Any]] = None
+    reasoning_effort: Optional[str] = None
 
 
 def _estimate_tokens(text: str) -> int:
@@ -218,12 +241,12 @@ def _stage_flexible_image_item(item: Any, index: int, temp_dir: Path) -> Path:
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
+async def health():
     return {"status": "ok"}
 
 
 @app.get("/api/auth/status")
-async def auth_status(request: Request) -> dict[str, bool]:
+async def auth_status(request: Request):
     return {
         "authRequired": is_auth_required(),
         "authenticated": is_request_authenticated(request),
@@ -231,7 +254,7 @@ async def auth_status(request: Request) -> dict[str, bool]:
 
 
 @app.post("/api/login")
-async def login(body: LoginRequest, request: Request, response: Response) -> dict[str, object]:
+async def login(body: LoginRequest, request: Request, response: Response):
     if not is_auth_required():
         return {"ok": True}
     if not verify_password(body.password) and not verify_password(body.password.strip()):
@@ -245,13 +268,13 @@ async def login(body: LoginRequest, request: Request, response: Response) -> dic
 
 
 @app.post("/api/logout")
-async def logout(request: Request, response: Response) -> dict[str, bool]:
+async def logout(request: Request, response: Response):
     clear_session_cookie(request, response)
     return {"ok": True}
 
 
 @app.get("/api/models")
-async def list_api_models() -> dict[str, object]:
+async def list_api_models():
     status_info = get_cookie_status()
     account_slot = str(status_info.get("authUser") or "")
     try:
@@ -263,8 +286,6 @@ async def list_api_models() -> dict[str, object]:
             "defaultModel": "gemini-auto",
         }
     except GenerationServiceError:
-        from api.gemini_service import _build_public_models_from_client
-
         return {
             "models": _build_public_models_from_client(None),
             "liveDiscovered": False,
@@ -274,7 +295,7 @@ async def list_api_models() -> dict[str, object]:
 
 
 @app.get("/v1/models")
-async def list_openai_models(_: None = Depends(require_api_or_admin_auth)) -> dict[str, object]:
+async def list_openai_models(_: None = Depends(require_api_or_admin_auth)):
     res = await list_api_models()
     now = int(time.time())
     return {
@@ -292,7 +313,7 @@ async def list_openai_models(_: None = Depends(require_api_or_admin_auth)) -> di
 
 
 @app.get("/api/admin/cookies")
-async def read_cookie_status(_: None = Depends(require_admin_auth)) -> dict[str, object]:
+async def read_cookie_status(_: None = Depends(require_admin_auth)):
     return get_cookie_status()
 
 
@@ -300,7 +321,7 @@ async def read_cookie_status(_: None = Depends(require_admin_auth)) -> dict[str,
 async def update_cookies(
     body: CookieUpdateRequest,
     _: None = Depends(require_admin_auth),
-) -> dict[str, object]:
+):
     try:
         save_cookies(
             secure_1psid=body.secure_1psid,
@@ -332,7 +353,7 @@ async def update_cookies(
 
 
 @app.post("/api/admin/cookies/refresh")
-async def refresh_cookies(_: None = Depends(require_admin_auth)) -> dict[str, object] | JSONResponse:
+async def refresh_cookies(_: None = Depends(require_admin_auth)):
     try:
         refresh_info = await refresh_cookies_session()
     except GenerationServiceError as exc:
@@ -349,7 +370,7 @@ async def refresh_cookies(_: None = Depends(require_admin_auth)) -> dict[str, ob
 
 
 @app.delete("/api/admin/cookies")
-async def remove_cookies(_: None = Depends(require_admin_auth)) -> dict[str, object]:
+async def remove_cookies(_: None = Depends(require_admin_auth)):
     clear_cookies()
     await reset_persistent_client()
     logger.info("Cleared stored Google session cookies.")
@@ -369,9 +390,9 @@ PYTHON_EXPORT_FILES = [
 
 
 @app.get("/api/python-bundle")
-async def get_python_bundle(_: None = Depends(require_admin_auth)) -> dict[str, list[dict[str, str]]]:
+async def get_python_bundle(_: None = Depends(require_admin_auth)):
     root = Path(__file__).resolve().parent.parent
-    files: list[dict[str, str]] = []
+    files: List[Dict[str, str]] = []
     for rel_path in PYTHON_EXPORT_FILES:
         target = root / rel_path
         if target.is_file():
@@ -392,11 +413,11 @@ def _as_bool(val: Any) -> bool:
 async def generate(
     request: Request,
     _: None = Depends(require_api_or_admin_auth),
-) -> JSONResponse:
+):
     content_type_hdr = (request.headers.get("content-type") or "").lower()
     temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_{uuid.uuid4().hex}"
     temp_dir.mkdir(parents=True, exist_ok=True)
-    saved_paths: list[Path] = []
+    saved_paths: List[Path] = []
     total_bytes = 0
 
     try:
@@ -547,10 +568,10 @@ async def openai_chat_completions(
 
     temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_oai_{uuid.uuid4().hex}"
     temp_dir.mkdir(parents=True, exist_ok=True)
-    saved_paths: list[Path] = []
+    saved_paths: List[Path] = []
 
     try:
-        prompt_segments: list[str] = []
+        prompt_segments: List[str] = []
         img_idx = 0
         for msg in body.messages:
             role = str(msg.get("role") or "user").upper()
@@ -563,7 +584,7 @@ async def openai_chat_completions(
                         else f"{role}: {content.strip()}"
                     )
             elif isinstance(content, list):
-                text_bits: list[str] = []
+                text_bits: List[str] = []
                 for part in content:
                     if not isinstance(part, dict):
                         continue
@@ -665,10 +686,10 @@ async def openai_chat_completions(
 
 
 def _extract_claude_prompt_and_images(
-    body: dict[str, Any], temp_dir: Path | None
-) -> tuple[str, list[Path]]:
-    segments: list[str] = []
-    saved_paths: list[Path] = []
+    body: Dict[str, Any], temp_dir: Optional[Path]
+) -> Tuple[str, List[Path]]:
+    segments: List[str] = []
+    saved_paths: List[Path] = []
     img_idx = 0
 
     system_val = body.get("system")
@@ -697,7 +718,7 @@ def _extract_claude_prompt_and_images(
                     else f"{role}: {content.strip()}"
                 )
         elif isinstance(content, list):
-            text_bits: list[str] = []
+            text_bits: List[str] = []
             for block in content:
                 if not isinstance(block, dict):
                     continue
@@ -736,9 +757,9 @@ def _extract_claude_prompt_and_images(
 
 
 @app.get("/claude/v1/models")
-async def list_claude_models(_: None = Depends(require_api_or_admin_auth)) -> dict[str, object]:
+async def list_claude_models(_: None = Depends(require_api_or_admin_auth)):
     res = await list_api_models()
-    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    models: List[Dict[str, Any]] = res["models"]  # type: ignore[assignment]
     created_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return {
         "data": [
@@ -760,7 +781,7 @@ async def list_claude_models(_: None = Depends(require_api_or_admin_auth)) -> di
 async def claude_count_tokens(
     request: Request,
     _: None = Depends(require_api_or_admin_auth),
-) -> dict[str, int]:
+):
     body = await request.json()
     full_prompt, _ = _extract_claude_prompt_and_images(body if isinstance(body, dict) else {}, None)
     return {"input_tokens": _estimate_tokens(full_prompt)}
@@ -863,9 +884,9 @@ async def claude_messages(
 
 @app.get("/v1beta/models")
 @app.get("/gemini/v1beta/models")
-async def list_gemini_native_models(_: None = Depends(require_api_or_admin_auth)) -> dict[str, object]:
+async def list_gemini_native_models(_: None = Depends(require_api_or_admin_auth)):
     res = await list_api_models()
-    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    models: List[Dict[str, Any]] = res["models"]  # type: ignore[assignment]
     return {
         "models": [
             {
@@ -887,10 +908,10 @@ async def list_gemini_native_models(_: None = Depends(require_api_or_admin_auth)
 async def get_gemini_native_model(
     model_id: str,
     _: None = Depends(require_api_or_admin_auth),
-) -> dict[str, object]:
+):
     raw_id = re.sub(r"^models/", "", model_id.strip())
     res = await list_api_models()
-    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    models: List[Dict[str, Any]] = res["models"]  # type: ignore[assignment]
     match = next((m for m in models if m["id"] == raw_id), None)
     if match is None:
         raise HTTPException(status_code=404, detail=f"Model models/{raw_id} not found.")
@@ -931,8 +952,8 @@ async def gemini_native_generate(
     temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_native_{uuid.uuid4().hex}"
     temp_dir.mkdir(parents=True, exist_ok=True)
     try:
-        segments: list[str] = []
-        saved_paths: list[Path] = []
+        segments: List[str] = []
+        saved_paths: List[Path] = []
         img_idx = 0
 
         sys_inst = body.get("systemInstruction") or body.get("system_instruction")
@@ -949,7 +970,7 @@ async def gemini_native_generate(
             if not isinstance(c, dict):
                 continue
             role = str(c.get("role") or "user").upper()
-            text_bits: list[str] = []
+            text_bits: List[str] = []
             for part in c.get("parts") or []:
                 if not isinstance(part, dict):
                     continue
@@ -1027,6 +1048,8 @@ async def gemini_native_generate(
 
 
 if not os.getenv("VERCEL"):
+    from fastapi.staticfiles import StaticFiles
+
     _root_dir = Path(__file__).resolve().parent.parent
     _dist_dir = _root_dir / "dist"
     _frontend_dir = _root_dir / "frontend"
