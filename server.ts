@@ -10,6 +10,7 @@ import multer from 'multer';
 import { GoogleGenAI } from '@google/genai';
 import {
   buildPublicModelList,
+  cleanSingleCookieValue,
   discoverGeminiAccountModels,
   GeminiWebError,
   generateWithGeminiCookies,
@@ -61,8 +62,20 @@ let cachedModelsEntry: {
   models: PublicModelInfo[];
 } | null = null;
 
+function cleanEnvValue(raw?: string): string {
+  let val = (raw || '').trim();
+  if (val.length >= 2 && val[0] === val[val.length - 1] && (val[0] === '"' || val[0] === "'")) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 function getAppPassword(): string {
-  return (process.env.APP_PASSWORD || '').trim();
+  for (const key of ['APP_PASSWORD', 'ADMIN_PASSWORD', 'GATEWAY_PASSWORD', 'VITE_APP_PASSWORD']) {
+    const val = cleanEnvValue(process.env[key]);
+    if (val) return val;
+  }
+  return '';
 }
 
 function isAuthRequired(): boolean {
@@ -773,13 +786,31 @@ async function createServer() {
   });
 
   app.post('/api/admin/cookies', requireAdminAuth, async (req, res) => {
-    const rawHeader = typeof req.body?.cookie_header === 'string' ? req.body.cookie_header.trim() : '';
-    const rawPsid = typeof req.body?.secure_1psid === 'string' ? req.body.secure_1psid.trim() : '';
-    const rawPsidts =
-      typeof req.body?.secure_1psidts === 'string' ? req.body.secure_1psidts.trim() : '';
+    let rawHeader = typeof req.body?.cookie_header === 'string' ? req.body.cookie_header.trim() : '';
+    let rawPsid = cleanSingleCookieValue(
+      typeof req.body?.secure_1psid === 'string' ? req.body.secure_1psid : '',
+      '__Secure-1PSID',
+    );
+    const rawPsidts = cleanSingleCookieValue(
+      typeof req.body?.secure_1psidts === 'string' ? req.body.secure_1psidts : '',
+      '__Secure-1PSIDTS',
+    );
     const rawAuthUser = typeof req.body?.auth_user === 'string' ? req.body.auth_user.trim() : '';
+
+    // Auto-detect if user pasted a full Cookie header or JSON export into the 1PSID box
+    if (
+      !rawHeader &&
+      (rawPsid.includes(';') ||
+        rawPsid.includes('\t') ||
+        rawPsid.startsWith('[') ||
+        rawPsid.startsWith('{'))
+    ) {
+      rawHeader = rawPsid;
+      rawPsid = '';
+    }
+
     const requestedMode: CookieMode =
-      req.body?.mode === 'header' || rawHeader ? 'header' : 'pair';
+      req.body?.mode === 'header' || Boolean(rawHeader) ? 'header' : 'pair';
 
     const parsedHeader = rawHeader ? parseCookieHeaderString(rawHeader) : null;
     const psid = parsedHeader?.get('__Secure-1PSID') || rawPsid;
@@ -793,12 +824,13 @@ async function createServer() {
       }
       if (!psid) {
         res.status(400).json({
-          detail: 'The Cookie header must contain __Secure-1PSID.',
+          detail:
+            'The Cookie header is missing __Secure-1PSID. Copy the full Cookie header from an authenticated gemini.google.com request.',
         });
         return;
       }
-    } else if (!psid || !psidts) {
-      res.status(400).json({ detail: 'Both __Secure-1PSID and __Secure-1PSIDTS are required.' });
+    } else if (!psid) {
+      res.status(400).json({ detail: '__Secure-1PSID is required.' });
       return;
     }
 
@@ -812,6 +844,7 @@ async function createServer() {
 
       const finalPsid = validation.rotatedCookies?.psid || psid;
       const finalPsidts = validation.rotatedCookies?.psidts || psidts;
+      const finalAuthUser = validation.authUser || authUser;
       const finalHeader =
         requestedMode === 'header'
           ? validation.rotatedCookies?.cookieHeader || rawHeader
@@ -822,11 +855,11 @@ async function createServer() {
         cookie_header: finalHeader,
         secure_1psid: finalPsid,
         secure_1psidts: finalPsidts,
-        auth_user: authUser,
+        auth_user: finalAuthUser,
       });
 
       cachedModelsEntry = {
-        fingerprint: computeFingerprint(finalPsid, authUser),
+        fingerprint: computeFingerprint(finalPsid, finalAuthUser),
         fetchedAt: Date.now(),
         models: validation.models,
       };

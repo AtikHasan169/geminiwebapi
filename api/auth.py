@@ -11,8 +11,19 @@ SESSION_TTL_SECONDS = 60 * 60 * 12  # 12 hours
 _EPHEMERAL_SECRET = secrets.token_hex(32)
 
 
+def _clean_env_value(val: str) -> str:
+    cleaned = (val or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
 def get_app_password() -> str:
-    return os.getenv("APP_PASSWORD", "").strip()
+    for env_key in ("APP_PASSWORD", "ADMIN_PASSWORD", "GATEWAY_PASSWORD", "VITE_APP_PASSWORD"):
+        val = _clean_env_value(os.getenv(env_key, ""))
+        if val:
+            return val
+    return ""
 
 
 def is_auth_required() -> bool:
@@ -20,7 +31,9 @@ def is_auth_required() -> bool:
 
 
 def _get_signing_key() -> bytes:
-    explicit = os.getenv("SESSION_SECRET", "").strip()
+    explicit = _clean_env_value(os.getenv("SESSION_SECRET", "")) or _clean_env_value(
+        os.getenv("COOKIE_ENCRYPTION_SECRET", "")
+    )
     if explicit:
         return explicit.encode("utf-8")
     pwd = get_app_password()
@@ -59,31 +72,50 @@ def verify_password(candidate: str) -> bool:
     configured = get_app_password()
     if not configured:
         return True
-    return hmac.compare_digest(candidate.encode("utf-8"), configured.encode("utf-8"))
+    cleaned_candidate = _clean_env_value(candidate)
+    return hmac.compare_digest(
+        candidate.encode("utf-8"), configured.encode("utf-8")
+    ) or hmac.compare_digest(
+        cleaned_candidate.encode("utf-8"), configured.encode("utf-8")
+    )
 
 
 def _extract_admin_token(request: Request) -> str | None:
     header_token = request.headers.get("x-admin-token", "").strip()
     if header_token:
         return header_token
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        candidate = auth_header[7:].strip()
+        if verify_session_token(candidate):
+            return candidate
     return request.cookies.get(SESSION_COOKIE_NAME)
 
 
 def is_request_authenticated(request: Request) -> bool:
     if not is_auth_required():
         return True
-    return verify_session_token(_extract_admin_token(request))
+    if verify_session_token(_extract_admin_token(request)):
+        return True
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header.lower().startswith("bearer ") and verify_password(auth_header[7:].strip()):
+        return True
+    api_key = request.headers.get("x-api-key", "").strip()
+    if api_key and verify_password(api_key):
+        return True
+    return False
 
 
 def require_admin_auth(request: Request) -> None:
-    """Require valid signed admin cookie or X-Admin-Token header when APP_PASSWORD is set."""
+    """Require valid signed admin cookie, X-Admin-Token, or APP_PASSWORD header when APP_PASSWORD is set."""
     if not is_auth_required():
         return
-    if not verify_session_token(_extract_admin_token(request)):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Admin sign-in required.",
-        )
+    if is_request_authenticated(request):
+        return
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Admin sign-in required.",
+    )
 
 
 def require_api_or_admin_auth(request: Request) -> None:
@@ -97,7 +129,7 @@ def require_api_or_admin_auth(request: Request) -> None:
     auth_header = request.headers.get("authorization", "").strip()
     if auth_header.lower().startswith("bearer "):
         candidate = auth_header[7:].strip()
-        if verify_password(candidate):
+        if verify_password(candidate) or verify_session_token(candidate):
             return
 
     api_key = request.headers.get("x-api-key", "").strip()

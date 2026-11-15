@@ -127,6 +127,8 @@ export default function App() {
     authRequired: false,
     authenticated: true,
   });
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [authCheckError, setAuthCheckError] = useState<string | null>(null);
   const [adminToken, setAdminToken] = useState<string | null>(() => readStoredAdminToken());
   const [activeView, setActiveView] = useState<StudioView>('playground');
   const [isDark, setIsDark] = useState(true);
@@ -211,17 +213,31 @@ export default function App() {
     fetch('/api/auth/status', {
       headers: storedToken ? { 'X-Admin-Token': storedToken } : {},
     })
-      .then((res) => res.json() as Promise<AuthStatus>)
-      .then((status) => {
-        setAuthState(status);
-        if (status.authRequired && !status.authenticated && storedToken) {
-          updateAdminToken(null);
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} on /api/auth/status`);
         }
-        if (!status.authRequired || status.authenticated) {
-          void refreshCookieStatus(storedToken);
+        return (await res.json()) as AuthStatus;
+      })
+      .then((status) => {
+        if (typeof status?.authRequired === 'boolean') {
+          setAuthState(status);
+          setAuthCheckError(null);
+          setAuthLoaded(true);
+          if (status.authRequired && !status.authenticated && storedToken) {
+            updateAdminToken(null);
+          }
+          if (!status.authRequired || status.authenticated) {
+            void refreshCookieStatus(storedToken);
+          }
+        } else {
+          throw new Error('Unexpected response from /api/auth/status');
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        setAuthCheckError((err as Error).message || 'Could not reach backend /api/auth/status.');
+        setAuthLoaded(true);
+      });
     void fetchModels(false);
   }, [fetchModels, refreshCookieStatus, updateAdminToken]);
 
@@ -238,7 +254,7 @@ export default function App() {
     e.preventDefault();
     if (saving) return;
     if (cookieMode === 'header' && !cookieHeader.trim()) return;
-    if (cookieMode === 'pair' && (!psid.trim() || !psidts.trim())) return;
+    if (cookieMode === 'pair' && !psid.trim()) return;
 
     setSaving(true);
     setFeedback(null);
@@ -266,19 +282,35 @@ export default function App() {
         },
         body: JSON.stringify(payload),
       });
-      const body = (await res.json().catch(() => ({}))) as CookieStatus & {
+      const rawText = await res.text();
+      let body: CookieStatus & {
         detail?: string;
+        message?: string;
+        error?: string;
         code?: string;
-      };
+      } = {} as CookieStatus;
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        // Non-JSON response body
+      }
+
       if (res.status === 401 && body.code !== 'GOOGLE_COOKIES_INVALID') {
         updateAdminToken(null);
         setAuthState({ authRequired: true, authenticated: false });
         return;
       }
       if (!res.ok) {
+        const errDetail =
+          body.detail ||
+          body.message ||
+          body.error ||
+          (rawText && !rawText.trim().startsWith('<')
+            ? `HTTP ${res.status}: ${rawText.slice(0, 180)}`
+            : `Backend returned HTTP ${res.status} on POST /api/admin/cookies. If deployed on Vercel, redeploy with the updated vercel.json.`);
         setFeedback({
           type: 'err',
-          text: body.detail || 'Failed to validate and save Google cookies.',
+          text: errDetail,
         });
         return;
       }
@@ -292,8 +324,11 @@ export default function App() {
         type: 'ok',
         text: `Validated session, encrypted to server disk, and discovered ${count} model options.`,
       });
-    } catch {
-      setFeedback({ type: 'err', text: 'Network error while saving cookies.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: `Network error while saving cookies: ${(err as Error).message || 'Failed to fetch'}`,
+      });
     } finally {
       setSaving(false);
     }
@@ -439,7 +474,7 @@ print(msg.content[0].text)`;
 
   const canSubmitCookies =
     !saving &&
-    (cookieMode === 'header' ? cookieHeader.trim().length > 0 : Boolean(psid.trim() && psidts.trim()));
+    (cookieMode === 'header' ? cookieHeader.trim().length > 0 : Boolean(psid.trim()));
 
   const meta = VIEW_META[activeView];
 
@@ -542,7 +577,13 @@ print(msg.content[0].text)`;
             <LoginGate onSuccess={handleLoginSuccess} />
           ) : (
             <div className="mx-auto max-w-[960px] space-y-6">
-              {!authState.authRequired && (
+              {authCheckError && (
+                <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                  <strong>Backend API connection error ({authCheckError}).</strong> If deployed on Vercel, ensure you redeploy the latest commit so <code className="font-mono">/api/*</code> routes to the Python serverless backend.
+                </div>
+              )}
+
+              {authLoaded && !authCheckError && !authState.authRequired && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
                   <strong>APP_PASSWORD is not set.</strong> Set{' '}
                   <code className="font-mono">APP_PASSWORD</code> in your host environment
@@ -705,7 +746,7 @@ print(msg.content[0].text)`;
                           htmlFor="psidts-input"
                           className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
                         >
-                          __Secure-1PSIDTS
+                          __Secure-1PSIDTS (Optional if rotated dynamically)
                         </label>
                         <input
                           id="psidts-input"
@@ -716,8 +757,7 @@ print(msg.content[0].text)`;
                           spellCheck={false}
                           value={psidts}
                           onChange={(e) => setPsidts(e.target.value)}
-                          placeholder="Paste __Secure-1PSIDTS cookie value"
-                          required
+                          placeholder="Paste __Secure-1PSIDTS cookie value (or leave blank to auto-rotate)"
                           className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
                         />
                       </div>

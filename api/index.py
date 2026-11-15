@@ -1,14 +1,20 @@
 import base64
 import json
 import logging
+import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Annotated, Any
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile, status
@@ -1020,10 +1026,11 @@ async def gemini_native_generate(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-_root_dir = Path(__file__).resolve().parent.parent
-_dist_dir = _root_dir / "dist"
-_frontend_dir = _root_dir / "frontend"
-if _dist_dir.is_dir():
-    app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")
-elif _frontend_dir.is_dir():
-    app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")
+if not os.getenv("VERCEL"):
+    _root_dir = Path(__file__).resolve().parent.parent
+    _dist_dir = _root_dir / "dist"
+    _frontend_dir = _root_dir / "frontend"
+    if _dist_dir.is_dir():
+        app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")
+    elif _frontend_dir.is_dir():
+        app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")

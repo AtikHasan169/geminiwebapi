@@ -78,18 +78,88 @@ interface HttpResponseData {
   body: string;
 }
 
+export function cleanSingleCookieValue(rawVal?: string | null, cookieName = ''): string {
+  let val = (rawVal || '').trim();
+  if (cookieName && val.toLowerCase().startsWith(`${cookieName.toLowerCase()}=`)) {
+    val = val.slice(cookieName.length + 1).trim();
+  }
+  if (val.endsWith(';')) {
+    val = val.slice(0, -1).trim();
+  }
+  if (val.length >= 2 && val[0] === val[val.length - 1] && (val[0] === '"' || val[0] === "'")) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
 export function parseCookieHeaderString(rawHeader: string): Map<string, string> {
   const jar = new Map<string, string>();
-  const cleaned = rawHeader.replace(/^cookie:\s*/i, '').trim();
-  for (const segment of cleaned.split(';')) {
-    const trimmed = segment.trim();
-    if (!trimmed) continue;
-    const eqIdx = trimmed.indexOf('=');
-    if (eqIdx <= 0) continue;
-    const name = trimmed.slice(0, eqIdx).trim();
-    const value = trimmed.slice(eqIdx + 1).trim();
-    if (name && value) {
-      jar.set(name, value);
+  const text = (rawHeader || '').trim();
+  if (!text) return jar;
+
+  // 1. JSON array (Cookie-Editor / EditThisCookie) or JSON object
+  if ((text.startsWith('[') && text.endsWith(']')) || (text.startsWith('{') && text.endsWith('}'))) {
+    try {
+      const parsedJson = JSON.parse(text) as unknown;
+      if (Array.isArray(parsedJson)) {
+        for (const item of parsedJson) {
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            const name = String(rec.name || rec.key || '').trim();
+            const val = String(rec.value || '').trim();
+            if (name && val) jar.set(name, val);
+          }
+        }
+        if (jar.size > 0) return jar;
+      } else if (parsedJson && typeof parsedJson === 'object') {
+        for (const [k, v] of Object.entries(parsedJson as Record<string, unknown>)) {
+          if ((typeof v === 'string' || typeof v === 'number') && k.trim() && String(v).trim()) {
+            jar.set(k.trim(), String(v).trim());
+          }
+        }
+        if (jar.size > 0) return jar;
+      }
+    } catch {
+      // Fall through to text parsers
+    }
+  }
+
+  // 2. Chrome DevTools Application -> Cookies tab-separated rows or Netscape cookie file
+  if (text.includes('\t')) {
+    for (const line of text.split(/\r?\n/)) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || trimmedLine.startsWith('#')) continue;
+      const cols = trimmedLine.split('\t').map((c) => c.trim());
+      if (cols.length >= 7 && (cols[0].toLowerCase().includes('google') || cols[0].startsWith('.'))) {
+        if (cols[5] && cols[6]) {
+          jar.set(cols[5], cols[6]);
+          continue;
+        }
+      }
+      if (cols.length >= 2 && !cols[0].includes('=')) {
+        const [name, val] = cols;
+        if (name && val && !name.toLowerCase().startsWith('name')) {
+          jar.set(name, val);
+        }
+      }
+    }
+    if (jar.size > 0) return jar;
+  }
+
+  // 3. Standard Cookie header string (single or multi-line)
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/^cookie\s*:\s*/i, '').trim();
+    if (!line) continue;
+    for (const segment of line.split(';')) {
+      const trimmed = segment.trim();
+      if (!trimmed) continue;
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const name = trimmed.slice(0, eqIdx).trim();
+      const value = cleanSingleCookieValue(trimmed.slice(eqIdx + 1));
+      if (name && value) {
+        jar.set(name, value);
+      }
     }
   }
   return jar;
@@ -98,6 +168,8 @@ export function parseCookieHeaderString(rawHeader: string): Map<string, string> 
 export function sanitizeAuthUser(authUser?: string | null): string {
   const trimmed = (authUser || '').trim();
   if (!trimmed) return '';
+  const match = /\/u\/(\d+)/.exec(trimmed);
+  if (match?.[1]) return match[1];
   return /^\d+$/.test(trimmed) ? trimmed : '';
 }
 
@@ -135,8 +207,11 @@ function mergeSetCookies(jar: Map<string, string>, setCookieHeader: string | str
 
 function buildCookieJarFromInput(input: CookieCredentialsInput): Map<string, string> {
   const jar = input.cookieHeader ? parseCookieHeaderString(input.cookieHeader) : new Map<string, string>();
-  if (input.psid?.trim()) jar.set('__Secure-1PSID', input.psid.trim());
-  if (input.psidts?.trim()) jar.set('__Secure-1PSIDTS', input.psidts.trim());
+  const cleanPsid = cleanSingleCookieValue(input.psid, '__Secure-1PSID');
+  const cleanPsidts = cleanSingleCookieValue(input.psidts, '__Secure-1PSIDTS');
+  if (cleanPsid) jar.set('__Secure-1PSID', cleanPsid);
+  if (cleanPsidts) jar.set('__Secure-1PSIDTS', cleanPsidts);
+  if (!jar.has('CONSENT')) jar.set('CONSENT', 'YES+');
   return jar;
 }
 
@@ -674,11 +749,18 @@ async function batchExecute(
   });
 }
 
+function extractSnlm0eToken(html: string): string | null {
+  return (
+    extractRegexGroup(html, /"SNlM0e"\s*:\s*"([^"]+)"/) ||
+    extractRegexGroup(html, /'SNlM0e'\s*:\s*'([^']+)'/)
+  );
+}
+
 async function initSessionFromCredentials(
   input: CookieCredentialsInput,
 ): Promise<GeminiSessionContext> {
   const jar = buildCookieJarFromInput(input);
-  const authUser = sanitizeAuthUser(input.authUser);
+  let authUser = sanitizeAuthUser(input.authUser);
 
   if (!jar.get('__Secure-1PSID')) {
     throw new GeminiWebError(
@@ -688,15 +770,23 @@ async function initSessionFromCredentials(
     );
   }
 
-  const appUrl = buildGeminiUrl('/app', authUser);
-  const tryInit = async () =>
-    httpsRequestRaw(appUrl, {
+  const navHeaders: Record<string, string> = {
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    'Upgrade-Insecure-Requests': '1',
+  };
+
+  const tryInitSlot = async (slot: string) =>
+    httpsRequestRaw(buildGeminiUrl('/app', slot), {
       method: 'GET',
       jar,
+      headers: navHeaders,
       timeoutMs: 25_000,
     });
 
-  let res = await tryInit();
+  let res = await tryInitSlot(authUser);
   if (res.statusCode === 429) {
     throw new GeminiWebError(
       'Google temporarily rate-limited requests from this server IP (HTTP 429).',
@@ -705,7 +795,7 @@ async function initSessionFromCredentials(
     );
   }
 
-  let accessToken = extractRegexGroup(res.body, /"SNlM0e":\s*"(.*?)"/);
+  let accessToken = extractSnlm0eToken(res.body);
   if (!accessToken) {
     await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
       method: 'POST',
@@ -718,19 +808,31 @@ async function initSessionFromCredentials(
       timeoutMs: 15_000,
     }).catch(() => {});
 
-    await httpsRequestRaw('https://www.google.com', {
-      method: 'GET',
-      jar,
-      timeoutMs: 15_000,
-    }).catch(() => {});
+    res = await tryInitSlot(authUser);
+    accessToken = extractSnlm0eToken(res.body);
+  }
 
-    res = await tryInit();
-    accessToken = extractRegexGroup(res.body, /"SNlM0e":\s*"(.*?)"/);
+  // Probe multi-account slots (/u/0, /u/1, /u/2) if authUser was not explicitly set
+  if (!accessToken && !authUser) {
+    for (const candidateSlot of ['0', '1', '2']) {
+      try {
+        const slotRes = await tryInitSlot(candidateSlot);
+        const tok = extractSnlm0eToken(slotRes.body);
+        if (tok) {
+          res = slotRes;
+          accessToken = tok;
+          authUser = candidateSlot;
+          break;
+        }
+      } catch {
+        // Continue probing next slot
+      }
+    }
   }
 
   if (!accessToken) {
     throw new GeminiWebError(
-      'Google session cookies are expired or invalid (SNlM0e token missing). Open Cookie Admin and paste fresh cookies (full Cookie header or 1PSID/1PSIDTS pair).',
+      'Google session cookies are expired or invalid (SNlM0e token missing). Open a fresh Incognito/Private window, sign in to gemini.google.com, copy the full Cookie header from Network -> otAQ7b, and close the window without signing out.',
       401,
       'AUTH_ERROR',
     );
@@ -739,10 +841,10 @@ async function initSessionFromCredentials(
   return {
     cookies: jar,
     accessToken,
-    buildLabel: extractRegexGroup(res.body, /"cfb2h":\s*"(.*?)"/),
-    sessionId: extractRegexGroup(res.body, /"FdrFJe":\s*"(.*?)"/),
-    language: extractRegexGroup(res.body, /"TuX5cc":\s*"(.*?)"/) || DEFAULT_LANGUAGE,
-    pushId: extractRegexGroup(res.body, /"qKIAYe":\s*"(.*?)"/) || DEFAULT_PUSH_ID,
+    buildLabel: extractRegexGroup(res.body, /"cfb2h"\s*:\s*"([^"]+)"/),
+    sessionId: extractRegexGroup(res.body, /"FdrFJe"\s*:\s*"([^"]+)"/),
+    language: extractRegexGroup(res.body, /"TuX5cc"\s*:\s*"([^"]+)"/) || DEFAULT_LANGUAGE,
+    pushId: extractRegexGroup(res.body, /"qKIAYe"\s*:\s*"([^"]+)"/) || DEFAULT_PUSH_ID,
     authUser,
     clientSessionId: crypto.randomUUID().toUpperCase(),
     reqId: 10_000 + Math.floor(Math.random() * 89_999),
@@ -807,37 +909,42 @@ export async function rotateGoogleSessionCookies(input: CookieCredentialsInput):
 export async function discoverGeminiAccountModels(input: CookieCredentialsInput): Promise<{
   models: PublicModelInfo[];
   rawModels: DiscoveredModel[];
+  authUser?: string;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const ctx = await initSessionFromCredentials(input);
-  const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
-  const { statusCode: accountStatus, models } = parseModelsFromBatchExec(statusRes.body);
+  let models: DiscoveredModel[] = [];
 
-  if (accountStatus === 1016) {
-    throw new GeminiWebError(
-      'Google session cookies are unauthenticated or expired (1016). Please paste fresh cookies in Cookie Admin.',
-      401,
-      'AUTH_ERROR',
-    );
-  }
-  if (accountStatus === 1060) {
-    throw new GeminiWebError(
-      'Gemini web access is not supported in this server region (1060).',
-      403,
-      'LOCATION_REJECTED',
-    );
-  }
-  if (accountStatus !== null && accountStatus !== 1000) {
-    throw new GeminiWebError(
-      `Google account rejected Gemini web access (status ${accountStatus}).`,
-      403,
-      'ACCOUNT_RESTRICTED',
-    );
+  try {
+    const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
+    const parsed = parseModelsFromBatchExec(statusRes.body);
+    models = parsed.models;
+
+    if (parsed.statusCode === 1016 && models.length === 0) {
+      throw new GeminiWebError(
+        'Google session cookies are unauthenticated or expired (1016). Please paste fresh cookies in Cookie Admin.',
+        401,
+        'AUTH_ERROR',
+      );
+    }
+    if (parsed.statusCode === 1060) {
+      throw new GeminiWebError(
+        'Gemini web access is not supported in this server region (1060).',
+        403,
+        'LOCATION_REJECTED',
+      );
+    }
+  } catch (err) {
+    if (err instanceof GeminiWebError) {
+      throw err;
+    }
+    models = [];
   }
 
   return {
     models: buildPublicModelList(models),
     rawModels: models,
+    authUser: ctx.authUser,
     rotatedCookies: getRotatedCredentials(ctx, input),
   };
 }
@@ -895,29 +1002,32 @@ async function executeSingleTurn(params: {
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const ctx = await initSessionFromCredentials(params.credentials);
-  const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
-  const { statusCode: accountStatus, models } = parseModelsFromBatchExec(statusRes.body);
+  let models: DiscoveredModel[] = [];
 
-  if (accountStatus === 1016) {
-    throw new GeminiWebError(
-      'Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.',
-      401,
-      'AUTH_ERROR',
-    );
-  }
-  if (accountStatus === 1060) {
-    throw new GeminiWebError(
-      'Gemini web access is not supported in this server location (1060).',
-      403,
-      'LOCATION_REJECTED',
-    );
-  }
-  if (accountStatus !== null && accountStatus !== 1000) {
-    throw new GeminiWebError(
-      `Google account rejected web access (status ${accountStatus}).`,
-      403,
-      'ACCOUNT_RESTRICTED',
-    );
+  try {
+    const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
+    const parsed = parseModelsFromBatchExec(statusRes.body);
+    models = parsed.models;
+
+    if (parsed.statusCode === 1016 && models.length === 0) {
+      throw new GeminiWebError(
+        'Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.',
+        401,
+        'AUTH_ERROR',
+      );
+    }
+    if (parsed.statusCode === 1060) {
+      throw new GeminiWebError(
+        'Gemini web access is not supported in this server location (1060).',
+        403,
+        'LOCATION_REJECTED',
+      );
+    }
+  } catch (err) {
+    if (err instanceof GeminiWebError) {
+      throw err;
+    }
+    models = [];
   }
 
   const {
