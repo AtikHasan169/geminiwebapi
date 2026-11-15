@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Play, RefreshCw, Search } from 'lucide-react';
+import { SyntaxCodeBlock } from './SyntaxCodeBlock.tsx';
 import type { PresetKey, PublicModelInfo } from '../types.ts';
 
 interface ModelsViewProps {
@@ -225,26 +226,33 @@ export function ModelsView({
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
                     {model.isAlias ? 'Smart Alias' : 'Account Model'} · Vision · Thinking
                   </div>
-                  <div className="grid grid-cols-3 gap-2 pt-1">
+                  <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
+                    <button
+                      type="button"
+                      onClick={() => onTestModel('multipart', model.id)}
+                      className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                    >
+                      <Play className="h-3 w-3" />
+                      <span>Multipart</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => onTestModel('openai', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                     >
-                      <Play className="h-3 w-3" />
-                      <span>OpenAI</span>
+                      OpenAI
                     </button>
                     <button
                       type="button"
                       onClick={() => onTestModel('claude', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                     >
                       Claude
                     </button>
                     <button
                       type="button"
                       onClick={() => onTestModel('gemini', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                     >
                       Gemini
                     </button>
@@ -290,23 +298,30 @@ export function ModelsView({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => onTestModel('openai', model.id)}
-                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            onClick={() => onTestModel('multipart', model.id)}
+                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                           >
                             <Play className="h-3 w-3" />
-                            <span>OpenAI</span>
+                            <span>Multipart</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onTestModel('openai', model.id)}
+                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                          >
+                            OpenAI
                           </button>
                           <button
                             type="button"
                             onClick={() => onTestModel('claude', model.id)}
-                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                           >
                             Claude
                           </button>
                           <button
                             type="button"
                             onClick={() => onTestModel('gemini', model.id)}
-                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
                           >
                             Gemini
                           </button>
@@ -369,9 +384,13 @@ export function ModelsView({
           </div>
         </div>
 
-        <pre className="max-h-[340px] overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-4 font-mono text-xs text-slate-800 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-200">
-          {schemaJson}
-        </pre>
+        <SyntaxCodeBlock
+          code={schemaJson}
+          mode="json"
+          wrap={true}
+          maxHeightClass="max-h-[340px]"
+          ariaLabel="Endpoint model list schema JSON"
+        />
       </section>
     </div>
   );
