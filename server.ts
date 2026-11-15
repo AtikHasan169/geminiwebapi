@@ -257,8 +257,18 @@ async function getActiveCookies(): Promise<{
   return null;
 }
 
+function hasEnvFallbackCookies(): boolean {
+  if ((process.env.GEMINI_COOKIES || '').trim()) return true;
+  return Boolean(
+    (process.env.GEMINI_SECURE_1PSID || '').trim() &&
+      (process.env.GEMINI_SECURE_1PSIDTS || '').trim(),
+  );
+}
+
 async function getCookieStatus() {
   const active = await getActiveCookies();
+  const ephemeralStorage = Boolean(process.env.VERCEL);
+  const envFallbackConfigured = hasEnvFallbackCookies();
   if (!active) {
     return {
       configured: false,
@@ -268,6 +278,9 @@ async function getCookieStatus() {
       fingerprint: null,
       updatedAt: null,
       lastRefreshedAt: null,
+      ephemeralStorage,
+      runtime: 'node' as const,
+      envFallbackConfigured,
     };
   }
   return {
@@ -278,6 +291,9 @@ async function getCookieStatus() {
     fingerprint: active.fingerprint,
     updatedAt: active.updatedAt,
     lastRefreshedAt: active.lastRefreshedAt,
+    ephemeralStorage,
+    runtime: 'node' as const,
+    envFallbackConfigured,
   };
 }
 

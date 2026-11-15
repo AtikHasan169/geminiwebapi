@@ -8,7 +8,7 @@ from typing import Any
 
 from gemini_webapi import GeminiClient
 
-from api.cookie_store import get_active_cookies, parse_cookie_header
+from api.cookie_store import get_active_cookies, parse_cookie_header, save_cookies
 
 try:
     from gemini_webapi.exceptions import AuthError, GeminiError, UsageLimitExceeded
@@ -319,6 +319,102 @@ async def _get_initialized_client() -> GeminiClient:
         return _persistent_client
 
 
+def _persist_rotated_cookies(
+    active: dict[str, Any] | None,
+    client: GeminiClient | None,
+    force_timestamp_update: bool = False,
+) -> bool:
+    if active is None or active.get("source") != "admin_store" or client is None:
+        return False
+
+    raw_cookies = getattr(client, "cookies", None)
+    if not isinstance(raw_cookies, dict):
+        if force_timestamp_update:
+            save_cookies(
+                secure_1psid=active.get("secure_1psid", ""),
+                secure_1psidts=active.get("secure_1psidts", ""),
+                cookie_header=active.get("cookie_header", ""),
+                mode=active.get("mode"),
+                auth_user=active.get("auth_user", ""),
+                updated_at=active.get("updated_at"),
+            )
+        return False
+
+    next_psid = str(raw_cookies.get("__Secure-1PSID") or active.get("secure_1psid") or "").strip()
+    next_psidts = str(
+        raw_cookies.get("__Secure-1PSIDTS") or active.get("secure_1psidts") or ""
+    ).strip()
+
+    prev_header = str(active.get("cookie_header") or "").strip()
+    merged_header = prev_header
+    header_changed = False
+    if active.get("mode") == "header":
+        parsed_prev = parse_cookie_header(prev_header)
+        merged_map = dict(parsed_prev)
+        for k, v in raw_cookies.items():
+            if k and v and str(merged_map.get(k, "")) != str(v):
+                merged_map[str(k)] = str(v)
+                header_changed = True
+        merged_header = "; ".join(f"{k}={v}" for k, v in merged_map.items())
+
+    pair_changed = (
+        next_psid != str(active.get("secure_1psid") or "")
+        or next_psidts != str(active.get("secure_1psidts") or "")
+    )
+    rotated = pair_changed or header_changed
+
+    if rotated or force_timestamp_update:
+        save_cookies(
+            secure_1psid=next_psid,
+            secure_1psidts=next_psidts,
+            cookie_header=merged_header if active.get("mode") == "header" else "",
+            mode=active.get("mode"),
+            auth_user=active.get("auth_user", ""),
+            updated_at=active.get("updated_at"),
+        )
+    return rotated
+
+
+async def refresh_cookies_session() -> dict[str, Any]:
+    active = get_active_cookies()
+    if active is None:
+        raise GenerationServiceError(
+            "No Google session cookies configured to refresh.",
+            status_code=400,
+            code="COOKIES_MISSING",
+        )
+
+    await reset_persistent_client()
+    auto_refresh = _should_auto_refresh()
+    client: GeminiClient | None = None
+    try:
+        client = await _get_initialized_client()
+        rotated = _persist_rotated_cookies(active, client, force_timestamp_update=True)
+        return {"rotated": rotated}
+    except AuthError as exc:
+        await reset_persistent_client()
+        raise GenerationServiceError(
+            "Google session cookies expired or invalid. Please paste fresh cookies in Cookie Admin.",
+            status_code=401,
+            code="AUTH_ERROR",
+        ) from exc
+    except Exception as exc:
+        await reset_persistent_client()
+        raise GenerationServiceError(
+            f"Session refresh failed: {exc}",
+            status_code=502,
+            code="SESSION_REFRESH_FAILED",
+        ) from exc
+    finally:
+        if not auto_refresh and client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                try:
+                    await close_fn()
+                except Exception:
+                    pass
+
+
 async def discover_models() -> tuple[list[dict[str, Any]], bool]:
     active = get_active_cookies()
     if active is None:
@@ -328,6 +424,7 @@ async def discover_models() -> tuple[list[dict[str, Any]], bool]:
     client: GeminiClient | None = None
     try:
         client = await _get_initialized_client()
+        _persist_rotated_cookies(active, client, force_timestamp_update=False)
         return _build_public_models_from_client(client), True
     except AuthError as exc:
         await reset_persistent_client()
@@ -450,6 +547,7 @@ async def _execute_single_turn(
                 status_code=502,
                 code="EMPTY_RESPONSE",
             )
+        _persist_rotated_cookies(get_active_cookies(), client, force_timestamp_update=False)
         return cleaned, model_label
     finally:
         cid = getattr(response, "cid", None) if response is not None else None

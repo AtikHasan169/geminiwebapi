@@ -74,13 +74,16 @@ def _normalize_record(data: dict[str, Any]) -> dict[str, Any] | None:
     if not psid or (mode == "pair" and not psidts) or (mode == "header" and not raw_header):
         return None
 
+    updated_at = str(data.get("updated_at") or "").strip()
+    last_refreshed_at = str(data.get("last_refreshed_at") or updated_at).strip()
     return {
         "mode": mode,
         "cookie_header": raw_header if mode == "header" else "",
         "secure_1psid": psid,
         "secure_1psidts": psidts,
         "auth_user": auth_user,
-        "updated_at": str(data.get("updated_at") or "").strip(),
+        "updated_at": updated_at,
+        "last_refreshed_at": last_refreshed_at,
     }
 
 
@@ -105,6 +108,8 @@ def save_cookies(
     cookie_header: str = "",
     mode: str | None = None,
     auth_user: str = "",
+    updated_at: str | None = None,
+    last_refreshed_at: str | None = None,
 ) -> dict[str, Any]:
     global _memory_store
     raw_header = (cookie_header or "").strip()
@@ -123,14 +128,17 @@ def save_cookies(
     elif not psid or not psidts:
         raise ValueError("Both __Secure-1PSID and __Secure-1PSIDTS are required.")
 
-    updated_at = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    final_updated_at = (updated_at or "").strip() or now_iso
+    final_refreshed_at = (last_refreshed_at or "").strip() or now_iso
     record = {
         "mode": resolved_mode,
         "cookie_header": raw_header if resolved_mode == "header" else "",
         "secure_1psid": psid,
         "secure_1psidts": psidts,
         "auth_user": sanitize_auth_user(auth_user),
-        "updated_at": updated_at,
+        "updated_at": final_updated_at,
+        "last_refreshed_at": final_refreshed_at,
     }
 
     store_path = _get_store_path()
@@ -143,7 +151,7 @@ def save_cookies(
         pass
 
     _memory_store = record
-    return {"updated_at": updated_at}
+    return {"updated_at": final_updated_at, "last_refreshed_at": final_refreshed_at}
 
 
 def clear_cookies() -> None:
@@ -206,8 +214,21 @@ def get_active_cookies() -> dict[str, Any] | None:
     return None
 
 
+def has_env_fallback_cookies() -> bool:
+    if os.getenv("GEMINI_COOKIES", "").strip():
+        return True
+    return bool(
+        os.getenv("GEMINI_SECURE_1PSID", "").strip()
+        and os.getenv("GEMINI_SECURE_1PSIDTS", "").strip()
+    )
+
+
 def get_cookie_status() -> dict[str, Any]:
     """Return masked status only; never expose raw cookie strings."""
+    is_vercel = bool(os.getenv("VERCEL"))
+    runtime_name = "vercel" if is_vercel else "python"
+    env_fallback = has_env_fallback_cookies()
+
     active = get_active_cookies()
     if active is None:
         return {
@@ -217,6 +238,10 @@ def get_cookie_status() -> dict[str, Any]:
             "authUser": "",
             "fingerprint": None,
             "updatedAt": None,
+            "lastRefreshedAt": None,
+            "ephemeralStorage": is_vercel,
+            "runtime": runtime_name,
+            "envFallbackConfigured": env_fallback,
         }
 
     return {
@@ -226,4 +251,8 @@ def get_cookie_status() -> dict[str, Any]:
         "authUser": active.get("auth_user", ""),
         "fingerprint": active.get("fingerprint"),
         "updatedAt": active.get("updated_at") or None,
+        "lastRefreshedAt": active.get("last_refreshed_at") or active.get("updated_at") or None,
+        "ephemeralStorage": is_vercel,
+        "runtime": runtime_name,
+        "envFallbackConfigured": env_fallback,
     }

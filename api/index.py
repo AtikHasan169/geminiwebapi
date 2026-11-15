@@ -31,6 +31,7 @@ from api.cookie_store import clear_cookies, get_cookie_status, save_cookies
 from api.gemini_service import (
     GenerationServiceError,
     discover_models,
+    refresh_cookies_session,
     reset_persistent_client,
     run_stateless_generate,
 )
@@ -172,7 +173,7 @@ async def auth_status(request: Request) -> dict[str, bool]:
 async def login(body: LoginRequest, request: Request, response: Response) -> dict[str, object]:
     if not is_auth_required():
         return {"ok": True}
-    if not verify_password(body.password):
+    if not verify_password(body.password) and not verify_password(body.password.strip()):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid APP_PASSWORD.",
@@ -269,12 +270,55 @@ async def update_cookies(
     return status_payload
 
 
+@app.post("/api/admin/cookies/refresh")
+async def refresh_cookies(_: None = Depends(require_admin_auth)) -> dict[str, object] | JSONResponse:
+    try:
+        refresh_info = await refresh_cookies_session()
+    except GenerationServiceError as exc:
+        if exc.status_code in (401, 403):
+            return JSONResponse(
+                status_code=422,
+                content={"detail": exc.message, "code": "GOOGLE_COOKIES_INVALID"},
+            )
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    status_payload = get_cookie_status()
+    status_payload["rotated"] = bool(refresh_info.get("rotated"))
+    return status_payload
+
+
 @app.delete("/api/admin/cookies")
 async def remove_cookies(_: None = Depends(require_admin_auth)) -> dict[str, object]:
     clear_cookies()
     await reset_persistent_client()
     logger.info("Cleared stored Google session cookies.")
     return get_cookie_status()
+
+
+PYTHON_EXPORT_FILES = [
+    "api/index.py",
+    "api/cookie_store.py",
+    "api/gemini_service.py",
+    "api/auth.py",
+    "requirements.txt",
+    "vercel.json",
+    "Dockerfile",
+    "README.md",
+]
+
+
+@app.get("/api/python-bundle")
+async def get_python_bundle(_: None = Depends(require_admin_auth)) -> dict[str, list[dict[str, str]]]:
+    root = Path(__file__).resolve().parent.parent
+    files: list[dict[str, str]] = []
+    for rel_path in PYTHON_EXPORT_FILES:
+        target = root / rel_path
+        if target.is_file():
+            try:
+                files.append({"path": rel_path, "content": target.read_text(encoding="utf-8")})
+            except OSError:
+                pass
+    return {"files": files}
 
 
 @app.post("/api/generate")
@@ -696,6 +740,29 @@ async def list_gemini_native_models(_: None = Depends(require_api_or_admin_auth)
     }
 
 
+@app.get("/v1beta/models/{model_id:path}")
+@app.get("/gemini/v1beta/models/{model_id:path}")
+async def get_gemini_native_model(
+    model_id: str,
+    _: None = Depends(require_api_or_admin_auth),
+) -> dict[str, object]:
+    raw_id = re.sub(r"^models/", "", model_id.strip())
+    res = await list_api_models()
+    models: list[dict[str, Any]] = res["models"]  # type: ignore[assignment]
+    match = next((m for m in models if m["id"] == raw_id), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail=f"Model models/{raw_id} not found.")
+    return {
+        "name": f"models/{match['id']}",
+        "version": "1.0",
+        "displayName": match["displayName"],
+        "description": match.get("description", ""),
+        "inputTokenLimit": 1_000_000,
+        "outputTokenLimit": 65_536,
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+    }
+
+
 @app.post("/v1beta/models/{model_action:path}")
 @app.post("/gemini/v1beta/models/{model_action:path}")
 async def gemini_native_generate(
@@ -817,6 +884,10 @@ async def gemini_native_generate(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-_frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
-if _frontend_dir.is_dir():
+_root_dir = Path(__file__).resolve().parent.parent
+_dist_dir = _root_dir / "dist"
+_frontend_dir = _root_dir / "frontend"
+if _dist_dir.is_dir():
+    app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")
+elif _frontend_dir.is_dir():
     app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")

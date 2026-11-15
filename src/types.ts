@@ -34,6 +34,9 @@ export interface CookieStatus {
   fingerprint?: string | null;
   updatedAt: string | null;
   lastRefreshedAt?: string | null;
+  ephemeralStorage?: boolean;
+  runtime?: 'vercel' | 'python' | 'node';
+  envFallbackConfigured?: boolean;
   availableModels?: PublicModelInfo[];
 }
 

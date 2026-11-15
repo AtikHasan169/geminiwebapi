@@ -600,6 +600,24 @@ print(msg.content[0].text)`;
                   </div>
                 )}
 
+                {cookieStatus?.ephemeralStorage && (
+                  <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <strong>Vercel Serverless Storage Notice</strong>
+                      <span className="font-mono text-[11px] font-semibold">
+                        Vercel Env Fallback:{' '}
+                        {cookieStatus.envFallbackConfigured ? 'Configured' : 'Not Configured'}
+                      </span>
+                    </div>
+                    <p className="mt-1">
+                      Cookies saved in Cookie Admin live in temporary <code className="font-mono">/tmp</code> storage and reset on cold starts (background auto-refresh timers are disabled on serverless). For permanent persistence across deployments and restarts, set{' '}
+                      <code className="font-mono">GEMINI_COOKIES</code> (or{' '}
+                      <code className="font-mono">GEMINI_SECURE_1PSID</code> +{' '}
+                      <code className="font-mono">GEMINI_SECURE_1PSIDTS</code>) in Vercel Project Settings &rarr; Environment Variables.
+                    </p>
+                  </div>
+                )}
+
                 <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-300">
                   <strong>Prevent fast cookie expiration (Chrome / Edge DBSC):</strong> Cookies copied from a regular Chrome or Edge profile expire rapidly because active browsing rotates device-bound tokens. Open a fresh{' '}
                   <strong>Chrome Incognito</strong> or <strong>Firefox Private</strong> window, sign in to{' '}
