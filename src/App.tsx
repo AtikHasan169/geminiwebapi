@@ -273,18 +273,34 @@ export default function App() {
     setModelLimitsInput(snap.config.modelLimits || {});
   }, []);
 
-  const fetchUsageSnapshot = useCallback(async () => {
-    try {
-      const res = await fetch('/api/usage');
-      if (!res.ok) return;
-      const snap = (await res.json()) as UsageSnapshot;
-      if (snap && snap.config) {
-        syncUsageFormFromSnapshot(snap);
+  const mergeLiveUsageIntoModels = useCallback((snap: UsageSnapshot) => {
+    setUsageSnapshot(snap);
+    setModels((prev) =>
+      prev.map((m) => {
+        const nextUsage = snap.models?.[m.id];
+        return nextUsage ? { ...m, usage: nextUsage } : m;
+      }),
+    );
+  }, []);
+
+  const fetchUsageSnapshot = useCallback(
+    async (syncFormInputs = true) => {
+      try {
+        const res = await fetch('/api/usage');
+        if (!res.ok) return;
+        const snap = (await res.json()) as UsageSnapshot;
+        if (snap && snap.config) {
+          if (syncFormInputs) {
+            syncUsageFormFromSnapshot(snap);
+          }
+          mergeLiveUsageIntoModels(snap);
+        }
+      } catch {
+        // Ignore transient error
       }
-    } catch {
-      // Ignore transient error
-    }
-  }, [syncUsageFormFromSnapshot]);
+    },
+    [mergeLiveUsageIntoModels, syncUsageFormFromSnapshot],
+  );
 
   const fetchModels = useCallback(
     async (forceRefresh = false) => {
@@ -364,8 +380,21 @@ export default function App() {
         setAuthLoaded(true);
       });
     void fetchModels(false);
-    void fetchUsageSnapshot();
+    void fetchUsageSnapshot(true);
   }, [fetchModels, fetchUsageSnapshot, refreshCookieStatus, updateAdminToken]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void fetchUsageSnapshot(false);
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [fetchUsageSnapshot]);
+
+  useEffect(() => {
+    void fetchUsageSnapshot(false);
+  }, [activeView, fetchUsageSnapshot]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
