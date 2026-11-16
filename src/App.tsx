@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import {
+  Activity,
   Check,
   Copy,
   Database,
@@ -8,6 +9,7 @@ import {
   LogOut,
   Moon,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
@@ -21,11 +23,13 @@ import { TopBar } from './components/TopBar.tsx';
 import type {
   AuthStatus,
   CookieStatus,
+  ModelLimitRule,
   ModelsResponse,
   PlaygroundLaunchSpec,
   PresetKey,
   PublicModelInfo,
   StudioView,
+  UsageSnapshot,
 } from './types.ts';
 
 const ADMIN_TOKEN_STORAGE_KEY = 'gemini_gateway_admin_token';
@@ -171,25 +175,35 @@ const FALLBACK_MODELS: PublicModelInfo[] = [
 const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
   playground: {
     title: 'API Request Playground',
-    subtitle: 'Test Multipart, OpenAI, Anthropic Claude, and Google Gemini Native requests with multi-mode Thinking & live upstream traces',
+    subtitle:
+      'Test Multipart, OpenAI, Anthropic Claude, and Google Gemini Native requests with multi-mode Thinking & X-RateLimit headers',
   },
   models: {
-    title: 'Live Model Registry',
-    subtitle: 'Real Gemini Web models discovered dynamically via otAQ7b RPC plus real upstream hex model IDs',
+    title: 'Live Model Registry & Quotas',
+    subtitle:
+      'Real Gemini Web models discovered dynamically via otAQ7b RPC with live per-model daily & minute quota tracking',
   },
   docs: {
     title: 'Multi-Protocol API Reference',
-    subtitle: 'Drop-in base URLs, authentication headers, and multi-mode Thinking examples for external automation scripts',
+    subtitle:
+      'Drop-in base URLs, authentication headers, and multi-mode Thinking examples for external automation scripts',
   },
   admin: {
-    title: 'Cookie Admin & Session Store',
-    subtitle: 'MongoDB Atlas or local encrypted cookie store with automatic RotateCookies recovery',
+    title: 'Cookie Admin, MongoDB & Usage Limits',
+    subtitle:
+      'MongoDB Atlas encrypted cookie store, automatic RotateCookies recovery, and configurable gateway & per-model rate limits',
   },
   deploy: {
     title: 'Python FastAPI Export Bundle',
     subtitle: 'Standalone Docker, VPS, and Vercel-ready FastAPI backend mirroring all 4 gateway protocols',
   },
 };
+
+function getBarColorClass(ratio: number): string {
+  if (ratio >= 0.95) return 'bg-red-600 dark:bg-red-500';
+  if (ratio >= 0.75) return 'bg-amber-500';
+  return 'bg-emerald-600 dark:bg-emerald-500';
+}
 
 export default function App() {
   const [authState, setAuthState] = useState<AuthStatus>({
@@ -206,6 +220,19 @@ export default function App() {
   const [liveDiscovered, setLiveDiscovered] = useState(false);
   const [accountSlot, setAccountSlot] = useState('');
   const [loadingModels, setLoadingModels] = useState(false);
+
+  const [usageSnapshot, setUsageSnapshot] = useState<UsageSnapshot | null>(null);
+  const [limitsEnabled, setLimitsEnabled] = useState(true);
+  const [rpmLimitInput, setRpmLimitInput] = useState(60);
+  const [rpdLimitInput, setRpdLimitInput] = useState(1500);
+  const [tpmLimitInput, setTpmLimitInput] = useState(250000);
+  const [tpdLimitInput, setTpdLimitInput] = useState(2000000);
+  const [modelLimitsInput, setModelLimitsInput] = useState<Record<string, ModelLimitRule>>({});
+  const [savingLimits, setSavingLimits] = useState(false);
+  const [resettingUsage, setResettingUsage] = useState(false);
+  const [usageFeedback, setUsageFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
 
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [launchSpec, setLaunchSpec] = useState<PlaygroundLaunchSpec | null>(null);
@@ -236,23 +263,52 @@ export default function App() {
     [adminToken],
   );
 
-  const fetchModels = useCallback(async (forceRefresh = false) => {
-    setLoadingModels(true);
+  const syncUsageFormFromSnapshot = useCallback((snap: UsageSnapshot) => {
+    setUsageSnapshot(snap);
+    setLimitsEnabled(Boolean(snap.config.enabled));
+    setRpmLimitInput(snap.config.rpmLimit);
+    setRpdLimitInput(snap.config.rpdLimit);
+    setTpmLimitInput(snap.config.tpmLimit);
+    setTpdLimitInput(snap.config.tpdLimit);
+    setModelLimitsInput(snap.config.modelLimits || {});
+  }, []);
+
+  const fetchUsageSnapshot = useCallback(async () => {
     try {
-      const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
+      const res = await fetch('/api/usage');
       if (!res.ok) return;
-      const data = (await res.json()) as ModelsResponse;
-      if (Array.isArray(data.models) && data.models.length > 0) {
-        setModels(data.models);
-        setLiveDiscovered(Boolean(data.liveDiscovered));
-        setAccountSlot(data.accountSlot || '');
+      const snap = (await res.json()) as UsageSnapshot;
+      if (snap && snap.config) {
+        syncUsageFormFromSnapshot(snap);
       }
     } catch {
-      // Retain existing models list
-    } finally {
-      setLoadingModels(false);
+      // Ignore transient error
     }
-  }, []);
+  }, [syncUsageFormFromSnapshot]);
+
+  const fetchModels = useCallback(
+    async (forceRefresh = false) => {
+      setLoadingModels(true);
+      try {
+        const res = await fetch(forceRefresh ? '/api/models?refresh=1' : '/api/models');
+        if (!res.ok) return;
+        const data = (await res.json()) as ModelsResponse;
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          setModels(data.models);
+          setLiveDiscovered(Boolean(data.liveDiscovered));
+          setAccountSlot(data.accountSlot || '');
+        }
+        if (data.usage && data.usage.config) {
+          syncUsageFormFromSnapshot(data.usage);
+        }
+      } catch {
+        // Retain existing models list
+      } finally {
+        setLoadingModels(false);
+      }
+    },
+    [syncUsageFormFromSnapshot],
+  );
 
   const refreshCookieStatus = useCallback(
     async (tokenOverride?: string | null) => {
@@ -308,7 +364,8 @@ export default function App() {
         setAuthLoaded(true);
       });
     void fetchModels(false);
-  }, [fetchModels, refreshCookieStatus, updateAdminToken]);
+    void fetchUsageSnapshot();
+  }, [fetchModels, fetchUsageSnapshot, refreshCookieStatus, updateAdminToken]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', isDark);
@@ -467,6 +524,91 @@ export default function App() {
     }
   }
 
+  async function handleSaveUsageLimits(e: FormEvent) {
+    e.preventDefault();
+    if (savingLimits) return;
+    setSavingLimits(true);
+    setUsageFeedback(null);
+
+    try {
+      const res = await fetch('/api/admin/usage/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildAdminHeaders(),
+        },
+        body: JSON.stringify({
+          enabled: limitsEnabled,
+          rpmLimit: rpmLimitInput,
+          rpdLimit: rpdLimitInput,
+          tpmLimit: tpmLimitInput,
+          tpdLimit: tpdLimitInput,
+          modelLimits: modelLimitsInput,
+        }),
+      });
+      if (res.status === 401) {
+        updateAdminToken(null);
+        setAuthState({ authRequired: true, authenticated: false });
+        return;
+      }
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { detail?: string };
+        setUsageFeedback({
+          type: 'err',
+          text: errBody.detail || `Failed to save usage limits (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      const nextSnap = (await res.json()) as UsageSnapshot;
+      syncUsageFormFromSnapshot(nextSnap);
+      void fetchModels(false);
+      setUsageFeedback({
+        type: 'ok',
+        text: `Saved gateway & per-model usage limits to ${
+          nextSnap.storageBackend === 'mongodb' ? 'MongoDB (usage_limits)' : 'server store'
+        }.`,
+      });
+    } catch (err) {
+      setUsageFeedback({
+        type: 'err',
+        text: `Network error saving usage limits: ${(err as Error).message}`,
+      });
+    } finally {
+      setSavingLimits(false);
+    }
+  }
+
+  async function handleResetUsageCounters() {
+    if (resettingUsage) return;
+    setResettingUsage(true);
+    setUsageFeedback(null);
+
+    try {
+      const res = await fetch('/api/admin/usage/reset', {
+        method: 'POST',
+        headers: buildAdminHeaders(),
+      });
+      if (res.status === 401) {
+        updateAdminToken(null);
+        setAuthState({ authRequired: true, authenticated: false });
+        return;
+      }
+      if (res.ok) {
+        const nextSnap = (await res.json()) as UsageSnapshot;
+        syncUsageFormFromSnapshot(nextSnap);
+        void fetchModels(false);
+        setUsageFeedback({
+          type: 'ok',
+          text: 'Reset all minute and daily usage counters.',
+        });
+      }
+    } catch {
+      setUsageFeedback({ type: 'err', text: 'Failed to reset usage counters.' });
+    } finally {
+      setResettingUsage(false);
+    }
+  }
+
   async function handleLogout() {
     await fetch('/api/logout', { method: 'POST', headers: buildAdminHeaders() });
     updateAdminToken(null);
@@ -483,6 +625,7 @@ export default function App() {
     updateAdminToken(nextToken);
     setAuthState({ authRequired: true, authenticated: true });
     void refreshCookieStatus(nextToken);
+    void fetchUsageSnapshot();
   }
 
   function getAdminSnippet(tab: SnippetTab): string {
@@ -563,6 +706,16 @@ for block in msg.content:
 
   const meta = VIEW_META[activeView];
 
+  const gReqMin = usageSnapshot?.global.requestsThisMinute ?? 0;
+  const gReqDay = usageSnapshot?.global.requestsToday ?? 0;
+  const gTokMin = usageSnapshot?.global.tokensThisMinute ?? 0;
+  const gTokDay = usageSnapshot?.global.tokensToday ?? 0;
+
+  const rpmRatio = rpmLimitInput > 0 ? Math.min(1, gReqMin / rpmLimitInput) : 0;
+  const rpdRatio = rpdLimitInput > 0 ? Math.min(1, gReqDay / rpdLimitInput) : 0;
+  const tpmRatio = tpmLimitInput > 0 ? Math.min(1, gTokMin / tpmLimitInput) : 0;
+  const tpdRatio = tpdLimitInput > 0 ? Math.min(1, gTokDay / tpdLimitInput) : 0;
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-slate-50 text-slate-900 dark:bg-[#090D16] dark:text-slate-100">
       <TopBar
@@ -628,6 +781,10 @@ for block in msg.content:
             liveDiscovered={liveDiscovered}
             loadingModels={loadingModels}
             onRefreshModels={() => void fetchModels(true)}
+            onUsageUpdated={() => {
+              void fetchUsageSnapshot();
+              void fetchModels(false);
+            }}
             launchSpec={launchSpec}
             clearSignal={0}
             apiKeyInput={apiKeyInput}
@@ -641,6 +798,7 @@ for block in msg.content:
             liveDiscovered={liveDiscovered}
             accountSlot={accountSlot}
             loading={loadingModels}
+            usageSnapshot={usageSnapshot}
             onRefresh={() => void fetchModels(true)}
             onTestModel={(preset, modelId) => openInPlayground(preset, modelId)}
           />
@@ -664,7 +822,9 @@ for block in msg.content:
             <div className="mx-auto max-w-[960px] space-y-6">
               {authCheckError && (
                 <div className="rounded-xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
-                  <strong>Backend API connection error ({authCheckError}).</strong> If deployed on Vercel, ensure you redeploy the latest commit so <code className="font-mono">/api/*</code> routes to the Python serverless backend.
+                  <strong>Backend API connection error ({authCheckError}).</strong> If deployed on
+                  Vercel, ensure you redeploy the latest commit so{' '}
+                  <code className="font-mono">/api/*</code> routes to the Python serverless backend.
                 </div>
               )}
 
@@ -687,7 +847,8 @@ for block in msg.content:
                         Google Session Cookies
                       </h2>
                       <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Live-validated against Gemini, rotated automatically, and encrypted in MongoDB or local disk.
+                        Live-validated against Gemini, rotated automatically, and encrypted in
+                        MongoDB or local disk.
                       </p>
                     </div>
                   </div>
@@ -745,26 +906,29 @@ for block in msg.content:
                       }`}
                     >
                       {cookieStatus?.mongoConnected
-                        ? 'MongoDB Connected (Encrypted cookie_sessions)'
+                        ? 'MongoDB Connected (Encrypted cookie_sessions & usage_limits)'
                         : cookieStatus?.mongoConfigured
                           ? 'MongoDB Unreachable · Using Local Encrypted File Fallback'
                           : 'Local Encrypted File Store (Set MONGODB_URI for MongoDB Atlas)'}
                     </span>
                   </div>
                   {cookieStatus?.lastRefreshedAt && (
-                    <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                    <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
                       Last keep-alive: {new Date(cookieStatus.lastRefreshedAt).toLocaleString()}
                     </span>
                   )}
                 </div>
 
-                {cookieStatus?.mongoConfigured && !cookieStatus?.mongoConnected && cookieStatus?.mongoError && (
-                  <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
-                    <strong>MongoDB connection error:</strong>{' '}
-                    <span className="font-mono">{cookieStatus.mongoError}</span>. Verify{' '}
-                    <code className="font-mono">MONGODB_URI</code> and Atlas IP network access (`0.0.0.0/0` for Vercel serverless).
-                  </div>
-                )}
+                {cookieStatus?.mongoConfigured &&
+                  !cookieStatus?.mongoConnected &&
+                  cookieStatus?.mongoError && (
+                    <div className="mb-4 rounded-lg border border-red-300 bg-red-50/90 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200">
+                      <strong>MongoDB connection error:</strong>{' '}
+                      <span className="font-mono">{cookieStatus.mongoError}</span>. Verify{' '}
+                      <code className="font-mono">MONGODB_URI</code> and Atlas IP network access
+                      (`0.0.0.0/0` for Vercel serverless).
+                    </div>
+                  )}
 
                 {cookieStatus?.ephemeralStorage && (
                   <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50/90 px-3.5 py-2.5 text-xs leading-relaxed text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
@@ -776,16 +940,22 @@ for block in msg.content:
                       </span>
                     </div>
                     <p className="mt-1">
-                      Cookies saved without <code className="font-mono">MONGODB_URI</code> live in temporary <code className="font-mono">/tmp</code> storage and reset on cold starts. Set{' '}
-                      <code className="font-mono">MONGODB_URI</code> (MongoDB Atlas) in Vercel Environment Variables so cookies and rotated tokens persist permanently across cold starts and redeployments.
+                      Cookies saved without <code className="font-mono">MONGODB_URI</code> live in
+                      temporary <code className="font-mono">/tmp</code> storage and reset on cold
+                      starts. Set <code className="font-mono">MONGODB_URI</code> (MongoDB Atlas) in
+                      Vercel Environment Variables so cookies and usage quotas persist permanently.
                     </p>
                   </div>
                 )}
 
                 <div className="mb-4 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-300">
-                  <strong>Prevent fast cookie expiration (Chrome / Edge DBSC):</strong> Cookies copied from a regular Chrome or Edge profile expire rapidly because active browsing rotates device-bound tokens. Open a fresh{' '}
-                  <strong>Chrome Incognito</strong> or <strong>Firefox Private</strong> window, sign in to{' '}
-                  <code className="font-mono">gemini.google.com</code>, copy the <code className="font-mono">Cookie</code> header from <code className="font-mono">otAQ7b</code>, and{' '}
+                  <strong>Prevent fast cookie expiration (Chrome / Edge DBSC):</strong> Cookies
+                  copied from a regular Chrome or Edge profile expire rapidly because active
+                  browsing rotates device-bound tokens. Open a fresh{' '}
+                  <strong>Chrome Incognito</strong> or <strong>Firefox Private</strong> window, sign
+                  in to <code className="font-mono">gemini.google.com</code>, copy the{' '}
+                  <code className="font-mono">Cookie</code> header from{' '}
+                  <code className="font-mono">otAQ7b</code>, and{' '}
                   <strong>close the private window without clicking Sign Out</strong>.
                 </div>
 
@@ -931,6 +1101,322 @@ for block in msg.content:
                 </form>
               </section>
 
+              {/* Gateway Rate Limits & Per-Model Usage Quotas */}
+              <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
+                <div className="mb-5 flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-4 dark:border-slate-800">
+                  <div className="flex items-start gap-2.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+                      <Activity className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                        Gateway Rate Limits &amp; Per-Model Usage Quotas
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Persisted in MongoDB (<code className="font-mono">usage_limits</code>) with{' '}
+                        <code className="font-mono">X-RateLimit-*</code> headers and HTTP{' '}
+                        <code className="font-mono">429</code> enforcement.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void fetchUsageSnapshot()}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Refresh Usage</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleResetUsageCounters()}
+                      disabled={resettingUsage}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-amber-500 hover:text-amber-700 disabled:opacity-50 sm:min-h-0 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200 dark:hover:border-amber-500 dark:hover:text-amber-400"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>{resettingUsage ? 'Resetting...' : 'Reset Counters'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Global Quota Utilization Bars */}
+                <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>Requests / Min (RPM)</span>
+                      <span className="font-mono tabular-nums">
+                        {usageSnapshot?.window.minuteResetSeconds ?? 60}s reset
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                      {gReqMin.toLocaleString()} /{' '}
+                      {rpmLimitInput > 0 ? rpmLimitInput.toLocaleString() : '∞'}
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className={`h-full transition-all ${getBarColorClass(rpmRatio)}`}
+                        style={{ width: `${Math.max(2, Math.round(rpmRatio * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>Requests / Day (RPD)</span>
+                      <span className="font-mono tabular-nums">
+                        {usageSnapshot?.window.currentDayUtc || 'UTC'}
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                      {gReqDay.toLocaleString()} /{' '}
+                      {rpdLimitInput > 0 ? rpdLimitInput.toLocaleString() : '∞'}
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className={`h-full transition-all ${getBarColorClass(rpdRatio)}`}
+                        style={{ width: `${Math.max(2, Math.round(rpdRatio * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>Tokens / Min (TPM)</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(tpmRatio * 100)}%
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                      {gTokMin.toLocaleString()} /{' '}
+                      {tpmLimitInput > 0 ? tpmLimitInput.toLocaleString() : '∞'}
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className={`h-full transition-all ${getBarColorClass(tpmRatio)}`}
+                        style={{ width: `${Math.max(2, Math.round(tpmRatio * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-[#090D16]">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      <span>Tokens / Day (TPD)</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.round(tpdRatio * 100)}%
+                      </span>
+                    </div>
+                    <div className="mt-1 font-mono text-sm font-bold tabular-nums text-slate-900 dark:text-white">
+                      {gTokDay.toLocaleString()} /{' '}
+                      {tpdLimitInput > 0 ? tpdLimitInput.toLocaleString() : '∞'}
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                      <div
+                        className={`h-full transition-all ${getBarColorClass(tpdRatio)}`}
+                        style={{ width: `${Math.max(2, Math.round(tpdRatio * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <form onSubmit={handleSaveUsageLimits} className="space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs dark:border-slate-800 dark:bg-[#090D16]">
+                    <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={limitsEnabled}
+                        onChange={(e) => setLimitsEnabled(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                      />
+                      <span>
+                        Enforce HTTP 429 Rate Limits when quotas are reached (uncheck to track
+                        usage without blocking requests)
+                      </span>
+                    </label>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      Store: {usageSnapshot?.storageBackend === 'mongodb' ? 'MongoDB' : 'Local File'}
+                    </span>
+                  </div>
+
+                  {/* Global Gateway Limits Inputs */}
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Global RPM Limit (0 = ∞)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={rpmLimitInput}
+                        onChange={(e) => setRpmLimitInput(Math.max(0, Number(e.target.value) || 0))}
+                        className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Global Daily Requests (RPD)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={rpdLimitInput}
+                        onChange={(e) => setRpdLimitInput(Math.max(0, Number(e.target.value) || 0))}
+                        className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Global Tokens / Min (TPM)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={1000}
+                        value={tpmLimitInput}
+                        onChange={(e) => setTpmLimitInput(Math.max(0, Number(e.target.value) || 0))}
+                        className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Global Tokens / Day (TPD)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={10000}
+                        value={tpdLimitInput}
+                        onChange={(e) => setTpdLimitInput(Math.max(0, Number(e.target.value) || 0))}
+                        className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Per-Model Quotas & Live Usage Table */}
+                  <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-400">
+                        <tr>
+                          <th className="px-3.5 py-2.5 font-semibold">Model ID</th>
+                          <th className="px-3 py-2.5 font-semibold">Daily Usage &amp; Quota Bar</th>
+                          <th className="px-3 py-2.5 font-semibold">Tokens Today</th>
+                          <th className="px-3 py-2.5 font-semibold">RPM Limit</th>
+                          <th className="px-3.5 py-2.5 font-semibold">Daily RPD Limit</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono dark:divide-slate-800">
+                        {models.map((m) => {
+                          const mMetrics = usageSnapshot?.models?.[m.id] || m.usage;
+                          const rule = modelLimitsInput[m.id] || {
+                            rpmLimit: mMetrics?.rpmLimit ?? 30,
+                            rpdLimit: mMetrics?.rpdLimit ?? 500,
+                          };
+                          const usedDay = mMetrics?.requestsToday ?? 0;
+                          const usedMin = mMetrics?.requestsThisMinute ?? 0;
+                          const tokDay = mMetrics?.totalTokensToday ?? 0;
+                          const ratio =
+                            rule.rpdLimit > 0 ? Math.min(1, usedDay / rule.rpdLimit) : 0;
+
+                          return (
+                            <tr key={m.id}>
+                              <td className="px-3.5 py-2.5">
+                                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                  {m.id}
+                                </div>
+                                <div className="font-sans text-[11px] text-slate-500 dark:text-slate-400">
+                                  {m.displayName}
+                                </div>
+                              </td>
+                              <td className="min-w-[180px] px-3 py-2.5 tabular-nums">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span>
+                                    {usedDay} / {rule.rpdLimit > 0 ? rule.rpdLimit : '∞'} day
+                                  </span>
+                                  <span className="text-slate-500 dark:text-slate-400">
+                                    RPM: {usedMin}/{rule.rpmLimit > 0 ? rule.rpmLimit : '∞'}
+                                  </span>
+                                </div>
+                                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                                  <div
+                                    className={`h-full transition-all ${getBarColorClass(ratio)}`}
+                                    style={{ width: `${Math.max(2, Math.round(ratio * 100))}%` }}
+                                  />
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 tabular-nums text-slate-700 dark:text-slate-300">
+                                <div>{tokDay.toLocaleString()} tok</div>
+                                {mMetrics?.reasoningTokensToday ? (
+                                  <div className="text-[10px] text-indigo-600 dark:text-indigo-400">
+                                    ({mMetrics.reasoningTokensToday.toLocaleString()} thinking)
+                                  </div>
+                                ) : null}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`${m.id} RPM limit`}
+                                  value={rule.rpmLimit}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setModelLimitsInput((prev) => ({
+                                      ...prev,
+                                      [m.id]: { ...rule, rpmLimit: val },
+                                    }));
+                                  }}
+                                  className="w-24 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                                />
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <input
+                                  type="number"
+                                  min={0}
+                                  aria-label={`${m.id} daily RPD limit`}
+                                  value={rule.rpdLimit}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    setModelLimitsInput((prev) => ({
+                                      ...prev,
+                                      [m.id]: { ...rule, rpdLimit: val },
+                                    }));
+                                  }}
+                                  className="w-28 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs tabular-nums text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
+                                />
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {usageFeedback && (
+                    <div
+                      role={usageFeedback.type === 'err' ? 'alert' : 'status'}
+                      className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                        usageFeedback.type === 'err'
+                          ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/70 dark:bg-red-950/60 dark:text-red-300'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      }`}
+                    >
+                      {usageFeedback.text}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-end gap-3">
+                    <button
+                      type="submit"
+                      disabled={savingLimits}
+                      className="min-h-[44px] w-full rounded-lg bg-emerald-700 px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50 sm:w-auto dark:bg-emerald-600 dark:hover:bg-emerald-500"
+                    >
+                      {savingLimits ? 'Saving Limits...' : 'Save Usage Limits'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
               <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 dark:border-slate-800 dark:bg-[#111827]">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -974,8 +1460,8 @@ for block in msg.content:
 
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
                   <span>
-                    Every request across all 4 protocols runs in temporary mode and deletes the chat in{' '}
-                    <code className="font-mono">finally</code>.
+                    Every request across all 4 protocols runs in temporary mode and deletes the chat
+                    in <code className="font-mono">finally</code>.
                   </span>
                   <button
                     type="button"
@@ -986,7 +1472,11 @@ for block in msg.content:
                         : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-200'
                     }`}
                   >
-                    {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedSnippet ? (
+                      <Check className="h-3.5 w-3.5" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
                     <span>{copiedSnippet ? 'Copied!' : 'Copy Snippet'}</span>
                   </button>
                 </div>

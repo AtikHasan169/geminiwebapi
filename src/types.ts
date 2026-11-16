@@ -9,6 +9,53 @@ export interface AuthStatus {
   authenticated: boolean;
 }
 
+export interface ModelLimitRule {
+  rpmLimit: number;
+  rpdLimit: number;
+}
+
+export interface UsageLimitsConfig {
+  enabled: boolean;
+  rpmLimit: number;
+  rpdLimit: number;
+  tpmLimit: number;
+  tpdLimit: number;
+  modelLimits: Record<string, ModelLimitRule>;
+}
+
+export interface ModelUsageMetrics {
+  modelId: string;
+  requestsThisMinute: number;
+  requestsToday: number;
+  rpmLimit: number;
+  rpdLimit: number;
+  promptTokensToday: number;
+  completionTokensToday: number;
+  reasoningTokensToday: number;
+  totalTokensToday: number;
+  totalRequestsAllTime: number;
+  lastUsedAt: string | null;
+}
+
+export interface UsageSnapshot {
+  config: UsageLimitsConfig;
+  storageBackend: 'mongodb' | 'file';
+  updatedAt: string | null;
+  window: {
+    currentDayUtc: string;
+    minuteResetSeconds: number;
+    dayResetSeconds: number;
+  };
+  global: {
+    requestsThisMinute: number;
+    requestsToday: number;
+    tokensThisMinute: number;
+    tokensToday: number;
+    totalRequestsAllTime: number;
+  };
+  models: Record<string, ModelUsageMetrics>;
+}
+
 export interface PublicModelInfo {
   id: string;
   displayName: string;
@@ -24,6 +71,7 @@ export interface PublicModelInfo {
   isAvailable?: boolean;
   isAlias?: boolean;
   description?: string;
+  usage?: ModelUsageMetrics;
 }
 
 export interface ModelsResponse {
@@ -37,6 +85,7 @@ export interface ModelsResponse {
     description: string;
     upstreamFlag: number;
   }>;
+  usage?: UsageSnapshot;
 }
 
 export interface CookieStatus {

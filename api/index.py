@@ -35,7 +35,16 @@ try:
         set_session_cookie,
         verify_password,
     )
-    from api.cookie_store import clear_cookies, get_cookie_status, save_cookies
+    from api.cookie_store import (
+        check_and_reserve_usage,
+        clear_cookies,
+        get_cookie_status,
+        get_usage_snapshot,
+        record_completed_usage,
+        reset_usage_counters,
+        save_cookies,
+        update_usage_config,
+    )
     from api.gemini_service import (
         THINKING_MODES_CATALOG,
         GenerationServiceError,
@@ -57,7 +66,16 @@ except ImportError:
         set_session_cookie,
         verify_password,
     )
-    from cookie_store import clear_cookies, get_cookie_status, save_cookies  # type: ignore[no-redef]
+    from cookie_store import (  # type: ignore[no-redef]
+        check_and_reserve_usage,
+        clear_cookies,
+        get_cookie_status,
+        get_usage_snapshot,
+        record_completed_usage,
+        reset_usage_counters,
+        save_cookies,
+        update_usage_config,
+    )
     from gemini_service import (  # type: ignore[no-redef]
         THINKING_MODES_CATALOG,
         GenerationServiceError,
@@ -88,6 +106,20 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=[
+        "Retry-After",
+        "X-RateLimit-Limit-Requests",
+        "X-RateLimit-Remaining-Requests",
+        "X-RateLimit-Reset-Requests",
+        "X-RateLimit-Limit-Tokens",
+        "X-RateLimit-Remaining-Tokens",
+        "X-RateLimit-Reset-Tokens",
+        "X-RateLimit-Model",
+        "X-RateLimit-Model-Limit-Day",
+        "X-RateLimit-Model-Remaining-Day",
+        "X-RateLimit-Model-Limit-RPM",
+        "X-RateLimit-Model-Remaining-RPM",
+    ],
 )
 
 
@@ -196,7 +228,6 @@ def _stage_image_url(url_str: str, index: int, temp_dir: Path) -> Path:
             target.write_bytes(raw)
             return target
 
-    # Also accept raw base64 string directly
     raw = _decode_base64_bytes(trimmed, index)
     mime = _detect_mime_from_bytes(raw, "image/jpeg")
     target = temp_dir / f"openai_img_{index}{MIME_TO_EXT[mime]}"
@@ -278,28 +309,61 @@ async def logout(request: Request, response: Response):
     return {"ok": True}
 
 
+@app.get("/api/usage")
+async def read_public_usage():
+    return get_usage_snapshot()
+
+
+@app.get("/api/admin/usage")
+async def read_admin_usage(_: None = Depends(require_admin_auth)):
+    return get_usage_snapshot()
+
+
+@app.post("/api/admin/usage/config")
+async def update_admin_usage_config(
+    request: Request,
+    _: None = Depends(require_admin_auth),
+):
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object for usage configuration.")
+    return update_usage_config(body)
+
+
+@app.post("/api/admin/usage/reset")
+async def reset_admin_usage_counters(_: None = Depends(require_admin_auth)):
+    return reset_usage_counters()
+
+
 @app.get("/api/models")
 async def list_api_models():
     status_info = get_cookie_status()
     account_slot = str(status_info.get("authUser") or "")
     try:
         models, live = await discover_models()
-        return {
-            "models": models,
-            "liveDiscovered": live,
-            "accountSlot": account_slot,
-            "defaultModel": models[0]["id"] if models else "gemini-2.5-flash",
-            "thinkingModes": THINKING_MODES_CATALOG,
-        }
     except GenerationServiceError:
-        fallback_models = _build_public_models_from_client(None)
-        return {
-            "models": fallback_models,
-            "liveDiscovered": False,
-            "accountSlot": account_slot,
-            "defaultModel": fallback_models[0]["id"] if fallback_models else "gemini-2.5-flash",
-            "thinkingModes": THINKING_MODES_CATALOG,
-        }
+        models = _build_public_models_from_client(None)
+        live = False
+
+    model_ids = [str(m.get("id") or "") for m in models if m.get("id")]
+    usage_snap = get_usage_snapshot(model_ids)
+    usage_models = usage_snap.get("models", {})
+    enriched_models: List[Dict[str, Any]] = []
+    for m in models:
+        mid = str(m.get("id") or "")
+        item = dict(m)
+        if mid and mid in usage_models:
+            item["usage"] = usage_models[mid]
+        enriched_models.append(item)
+
+    return {
+        "models": enriched_models,
+        "liveDiscovered": live,
+        "accountSlot": account_slot,
+        "defaultModel": enriched_models[0]["id"] if enriched_models else "gemini-2.5-flash",
+        "thinkingModes": THINKING_MODES_CATALOG,
+        "usage": usage_snap,
+    }
 
 
 @app.get("/v1/models")
@@ -428,7 +492,6 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
 
     try:
         if content_type_hdr.startswith("image/") or "application/octet-stream" in content_type_hdr:
-            # Direct raw binary image body (zero multipart or base64 framing overhead)
             raw_bytes = await request.body()
             if not raw_bytes:
                 raise HTTPException(
@@ -577,7 +640,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             img_idx = 0
             for item in raw_items:
                 if hasattr(item, "read"):
-                    upload = item  # UploadFile
+                    upload = item
                     if not getattr(upload, "filename", None) and not getattr(upload, "content_type", None):
                         continue
                     img_idx += 1
@@ -618,6 +681,20 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                         )
                     saved_paths.append(staged_path)
 
+        est_prompt_tokens = _estimate_tokens(clean_prompt)
+        allowed, err_info, rl_headers = check_and_reserve_usage(req_model, est_prompt_tokens)
+        if not allowed and err_info:
+            return JSONResponse(
+                status_code=429,
+                headers=rl_headers,
+                content={
+                    "detail": err_info["message"],
+                    "code": "RATE_LIMIT_EXCEEDED",
+                    "scope": err_info["scope"],
+                    "retry_after": err_info["retryAfter"],
+                },
+            )
+
         gen_res = await run_stateless_generate(
             prompt=clean_prompt,
             file_paths=saved_paths,
@@ -633,8 +710,16 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
         active_thinking_mode = str(gen_res.get("thinking_mode") or resolved_req_thinking_mode)
         thinking_enabled = bool(gen_res.get("thinking_enabled"))
 
+        rl_headers = record_completed_usage(
+            active_model,
+            est_prompt_tokens,
+            _estimate_tokens(text),
+            _estimate_tokens(thoughts) if thoughts else 0,
+        )
+
         duration_ms = max(1, int(round((time.time() - started_at) * 1000)))
         return JSONResponse(
+            headers=rl_headers,
             content={
                 "success": True,
                 "mode": "fast_binary" if fast_mode else "standard",
@@ -646,7 +731,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 "payload_bytes": total_bytes,
                 "duration_ms": duration_ms,
                 "text": text,
-            }
+            },
         )
     except GenerationServiceError as exc:
         logger.warning("Generation failed: code=%s status=%d", exc.code, exc.status_code)
@@ -735,6 +820,21 @@ async def openai_chat_completions(
         )
         use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in body.model.lower()
 
+        prompt_tokens = _estimate_tokens(full_prompt)
+        allowed, err_info, rl_headers = check_and_reserve_usage(body.model, prompt_tokens)
+        if not allowed and err_info:
+            return JSONResponse(
+                status_code=429,
+                headers=rl_headers,
+                content={
+                    "error": {
+                        "message": err_info["message"],
+                        "type": "rate_limit_exceeded",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+            )
+
         gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
@@ -750,9 +850,13 @@ async def openai_chat_completions(
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
-        prompt_tokens = _estimate_tokens(full_prompt)
         reasoning_tokens = _estimate_tokens(thoughts) if thoughts else 0
-        completion_tokens = _estimate_tokens(text) + reasoning_tokens
+        raw_completion_tokens = _estimate_tokens(text)
+        completion_tokens = raw_completion_tokens + reasoning_tokens
+
+        rl_headers = record_completed_usage(
+            active_model, prompt_tokens, raw_completion_tokens, reasoning_tokens
+        )
 
         if body.stream:
             async def event_stream():
@@ -784,13 +888,16 @@ async def openai_chat_completions(
                 yield f"data: {json.dumps(c2)}\n\n"
                 yield "data: [DONE]\n\n"
 
-            return StreamingResponse(event_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                event_stream(), media_type="text/event-stream", headers=rl_headers
+            )
 
         message_obj: Dict[str, Any] = {"role": "assistant", "content": text}
         if thoughts:
             message_obj["reasoning_content"] = thoughts
 
         return JSONResponse(
+            headers=rl_headers,
             content={
                 "id": completion_id,
                 "object": "chat.completion",
@@ -808,7 +915,7 @@ async def openai_chat_completions(
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
-            }
+            },
         )
     except GenerationServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -975,6 +1082,21 @@ async def claude_messages(
         resolved_thinking_mode = _resolve_claude_thinking_mode(body, req_model)
         use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in req_model.lower()
 
+        in_tok = _estimate_tokens(full_prompt)
+        allowed, err_info, rl_headers = check_and_reserve_usage(req_model, in_tok)
+        if not allowed and err_info:
+            return JSONResponse(
+                status_code=429,
+                headers=rl_headers,
+                content={
+                    "type": "error",
+                    "error": {
+                        "type": "rate_limit_error",
+                        "message": err_info["message"],
+                    },
+                },
+            )
+
         gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
@@ -987,12 +1109,15 @@ async def claude_messages(
         active_model = str(gen_res.get("model") or req_model)
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-        in_tok = _estimate_tokens(full_prompt)
-        out_tok = _estimate_tokens(text) + (_estimate_tokens(thoughts) if thoughts else 0)
+        raw_out_tok = _estimate_tokens(text)
+        thought_tok = _estimate_tokens(thoughts) if thoughts else 0
+        out_tok = raw_out_tok + thought_tok
+
+        rl_headers = record_completed_usage(active_model, in_tok, raw_out_tok, thought_tok)
 
         if body.get("stream"):
             async def claude_stream():
-                def fmt(evt: str, data: dict[str, Any]) -> str:
+                def fmt(evt: str, data: Dict[str, Any]) -> str:
                     return f"event: {evt}\ndata: {json.dumps(data)}\n\n"
 
                 yield fmt(
@@ -1023,7 +1148,9 @@ async def claude_messages(
                 yield fmt("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": out_tok}})
                 yield fmt("message_stop", {"type": "message_stop"})
 
-            return StreamingResponse(claude_stream(), media_type="text/event-stream")
+            return StreamingResponse(
+                claude_stream(), media_type="text/event-stream", headers=rl_headers
+            )
 
         content_blocks: List[Dict[str, Any]] = []
         if thoughts:
@@ -1031,6 +1158,7 @@ async def claude_messages(
         content_blocks.append({"type": "text", "text": text})
 
         return JSONResponse(
+            headers=rl_headers,
             content={
                 "id": msg_id,
                 "type": "message",
@@ -1040,7 +1168,7 @@ async def claude_messages(
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
                 "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
-            }
+            },
         )
     except GenerationServiceError as exc:
         return JSONResponse(
@@ -1198,6 +1326,21 @@ async def gemini_native_generate(
         resolved_thinking_mode = _resolve_gemini_thinking_mode(gen_cfg, req_model)
         use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in req_model.lower()
 
+        in_tok = _estimate_tokens(full_prompt)
+        allowed, err_info, rl_headers = check_and_reserve_usage(req_model, in_tok)
+        if not allowed and err_info:
+            return JSONResponse(
+                status_code=429,
+                headers=rl_headers,
+                content={
+                    "error": {
+                        "code": 429,
+                        "message": err_info["message"],
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+            )
+
         gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
@@ -1211,9 +1354,10 @@ async def gemini_native_generate(
         thoughts = str(gen_res.get("thoughts") or "")
         active_model = str(gen_res.get("model") or req_model)
 
-        in_tok = _estimate_tokens(full_prompt)
         thought_tok = _estimate_tokens(thoughts) if thoughts else 0
         out_tok = _estimate_tokens(text)
+        rl_headers = record_completed_usage(active_model, in_tok, out_tok, thought_tok)
+
         parts_list: List[Dict[str, Any]] = []
         if thoughts:
             parts_list.append({"text": thoughts, "thought": True})
@@ -1243,9 +1387,11 @@ async def gemini_native_generate(
             async def gemini_sse():
                 yield f"data: {json.dumps(payload)}\n\n"
 
-            return StreamingResponse(gemini_sse(), media_type="text/event-stream")
+            return StreamingResponse(
+                gemini_sse(), media_type="text/event-stream", headers=rl_headers
+            )
 
-        return JSONResponse(content=payload)
+        return JSONResponse(content=payload, headers=rl_headers)
     except GenerationServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:

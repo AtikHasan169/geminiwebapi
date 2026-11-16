@@ -6,9 +6,10 @@ import logging
 import os
 import re
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 try:
@@ -28,10 +29,26 @@ _EPHEMERAL_KEY_MATERIAL = secrets.token_hex(32)
 _SALT = b"gemini-gateway-cookie-store-v1"
 _MONGO_DOC_ID = "active_session"
 _MONGO_COLLECTION = "cookie_sessions"
+_MONGO_USAGE_DOC_ID = "gateway_usage_state"
+_MONGO_USAGE_COLLECTION = "usage_limits"
+
+DEFAULT_MODEL_LIMITS: Dict[str, Dict[str, int]] = {
+    "gemini-2.5-flash": {"rpmLimit": 30, "rpdLimit": 500},
+    "gemini-2.5-pro": {"rpmLimit": 15, "rpdLimit": 150},
+    "gemini-2.5-flash-thinking": {"rpmLimit": 15, "rpdLimit": 200},
+    "gemini-3.0-flash": {"rpmLimit": 30, "rpdLimit": 500},
+    "gemini-3.0-pro": {"rpmLimit": 15, "rpdLimit": 150},
+    "gemini-3.0-flash-thinking": {"rpmLimit": 15, "rpdLimit": 200},
+    "gemini-deep-research": {"rpmLimit": 5, "rpdLimit": 50},
+}
 
 # In-memory cache of runtime cookies saved via Cookie Admin
 _memory_store: Optional[Dict[str, Any]] = None
 _memory_backend: str = "none"
+
+# In-memory cache of usage limits & counters
+_usage_memory_state: Optional[Dict[str, Any]] = None
+_usage_storage_backend: str = "file"
 
 # Cached MongoClient instance across warm serverless invocations
 _mongo_client: Any = None
@@ -84,7 +101,7 @@ def get_mongo_db_name(uri: str = "") -> str:
     return "gemini_gateway"
 
 
-def _get_mongo_collection() -> Optional[Any]:
+def _get_mongo_db() -> Optional[Any]:
     global _mongo_client, _mongo_client_uri, _last_mongo_error, _last_mongo_connected
     uri = get_mongo_uri()
     if not uri:
@@ -107,13 +124,26 @@ def _get_mongo_collection() -> Optional[Any]:
             )
             _mongo_client_uri = uri
         db_name = get_mongo_db_name(uri)
-        coll = _mongo_client[db_name][_MONGO_COLLECTION]
-        return coll
+        return _mongo_client[db_name]
     except Exception as exc:
         _last_mongo_connected = False
         _last_mongo_error = str(exc)[:180]
         logger.warning("MongoDB client initialization failed: %s", _last_mongo_error)
         return None
+
+
+def _get_mongo_collection() -> Optional[Any]:
+    db = _get_mongo_db()
+    if db is None:
+        return None
+    return db[_MONGO_COLLECTION]
+
+
+def _get_mongo_usage_collection() -> Optional[Any]:
+    db = _get_mongo_db()
+    if db is None:
+        return None
+    return db[_MONGO_USAGE_COLLECTION]
 
 
 def check_mongo_connection() -> bool:
@@ -141,7 +171,6 @@ def parse_cookie_header(raw_header: str) -> Dict[str, str]:
 
     cookies: Dict[str, str] = {}
 
-    # 1. Support JSON array (Cookie-Editor / EditThisCookie export) or JSON dict
     if (text.startswith("[") and text.endswith("]")) or (
         text.startswith("{") and text.endswith("}")
     ):
@@ -165,7 +194,6 @@ def parse_cookie_header(raw_header: str) -> Dict[str, str]:
         except Exception:
             pass
 
-    # 2. Support Chrome DevTools Application -> Cookies tab-separated rows or Netscape format
     if "\t" in text:
         for line in text.splitlines():
             line_str = line.strip()
@@ -183,7 +211,6 @@ def parse_cookie_header(raw_header: str) -> Dict[str, str]:
         if cookies:
             return cookies
 
-    # 3. Standard Cookie header string (single or multi-line)
     for raw_line in text.splitlines():
         line = re.sub(r"^cookie\s*:\s*", "", raw_line.strip(), flags=re.IGNORECASE).strip()
         if not line:
@@ -220,6 +247,11 @@ def compute_fingerprint(psid: str, auth_user: str = "") -> str:
 def _get_store_path() -> Path:
     raw = os.getenv("COOKIE_STORE_PATH", "/tmp/gemini_cookie_store.enc").strip()
     return Path(raw or "/tmp/gemini_cookie_store.enc")
+
+
+def _get_usage_store_path() -> Path:
+    raw = os.getenv("USAGE_STORE_PATH", "/tmp/gemini_usage_store.json").strip()
+    return Path(raw or "/tmp/gemini_usage_store.json")
 
 
 def _get_secret_material() -> str:
@@ -623,3 +655,459 @@ def get_cookie_status() -> Dict[str, Any]:
         "runtime": runtime_name,
         "envFallbackConfigured": env_fallback,
     }
+
+
+# ==============================================================================
+# Gateway Usage Limits & Per-Model Quota Tracking (MongoDB + Local Fallback)
+# ==============================================================================
+
+
+def _default_limit_for_model(model_id: str) -> Dict[str, int]:
+    key = (model_id or "").strip().lower()
+    if key in DEFAULT_MODEL_LIMITS:
+        return dict(DEFAULT_MODEL_LIMITS[key])
+    if "research" in key or "deep" in key:
+        return {"rpmLimit": 5, "rpdLimit": 50}
+    if "pro" in key or "thinking" in key:
+        return {"rpmLimit": 15, "rpdLimit": 150}
+    return {"rpmLimit": 30, "rpdLimit": 500}
+
+
+def _build_default_usage_state() -> Dict[str, Any]:
+    now_dt = datetime.now(timezone.utc)
+    day_str = now_dt.strftime("%Y-%m-%d")
+    min_slot = int(time.time() // 60)
+    return {
+        "config": {
+            "enabled": True,
+            "rpmLimit": int(os.getenv("RATE_LIMIT_RPM", "60") or 60),
+            "rpdLimit": int(os.getenv("RATE_LIMIT_RPD", "1500") or 1500),
+            "tpmLimit": int(os.getenv("RATE_LIMIT_TPM", "250000") or 250000),
+            "tpdLimit": int(os.getenv("RATE_LIMIT_TPD", "2000000") or 2000000),
+            "modelLimits": {k: dict(v) for k, v in DEFAULT_MODEL_LIMITS.items()},
+        },
+        "updatedAt": None,
+        "dayUtc": day_str,
+        "minuteSlot": min_slot,
+        "global": {
+            "requestsThisMinute": 0,
+            "requestsToday": 0,
+            "tokensThisMinute": 0,
+            "tokensToday": 0,
+            "totalRequestsAllTime": 0,
+        },
+        "models": {},
+    }
+
+
+def _roll_usage_windows(state: Dict[str, Any]) -> bool:
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    day_str = now_dt.strftime("%Y-%m-%d")
+    min_slot = int(now_ts // 60)
+    changed = False
+
+    cfg = state.setdefault("config", {})
+    cfg.setdefault("enabled", True)
+    cfg.setdefault("rpmLimit", 60)
+    cfg.setdefault("rpdLimit", 1500)
+    cfg.setdefault("tpmLimit", 250000)
+    cfg.setdefault("tpdLimit", 2000000)
+    model_limits = cfg.setdefault("modelLimits", {})
+    for mid, mdef in DEFAULT_MODEL_LIMITS.items():
+        if mid not in model_limits or not isinstance(model_limits[mid], dict):
+            model_limits[mid] = dict(mdef)
+
+    g = state.setdefault("global", {})
+    g.setdefault("requestsThisMinute", 0)
+    g.setdefault("requestsToday", 0)
+    g.setdefault("tokensThisMinute", 0)
+    g.setdefault("tokensToday", 0)
+    g.setdefault("totalRequestsAllTime", 0)
+
+    models_map = state.setdefault("models", {})
+
+    if state.get("dayUtc") != day_str:
+        state["dayUtc"] = day_str
+        state["minuteSlot"] = min_slot
+        g["requestsToday"] = 0
+        g["tokensToday"] = 0
+        g["requestsThisMinute"] = 0
+        g["tokensThisMinute"] = 0
+        for mrec in models_map.values():
+            if isinstance(mrec, dict):
+                mrec["requestsToday"] = 0
+                mrec["requestsThisMinute"] = 0
+                mrec["promptTokensToday"] = 0
+                mrec["completionTokensToday"] = 0
+                mrec["reasoningTokensToday"] = 0
+                mrec["totalTokensToday"] = 0
+        changed = True
+    elif state.get("minuteSlot") != min_slot:
+        state["minuteSlot"] = min_slot
+        g["requestsThisMinute"] = 0
+        g["tokensThisMinute"] = 0
+        for mrec in models_map.values():
+            if isinstance(mrec, dict):
+                mrec["requestsThisMinute"] = 0
+        changed = True
+
+    return changed
+
+
+def _load_usage_state() -> Dict[str, Any]:
+    global _usage_memory_state, _usage_storage_backend, _last_mongo_connected, _last_mongo_error
+    if _usage_memory_state is not None:
+        _roll_usage_windows(_usage_memory_state)
+        return _usage_memory_state
+
+    coll = _get_mongo_usage_collection()
+    if coll is not None:
+        try:
+            doc = coll.find_one({"_id": _MONGO_USAGE_DOC_ID})
+            _last_mongo_connected = True
+            _last_mongo_error = None
+            if doc and isinstance(doc, dict) and isinstance(doc.get("state"), dict):
+                loaded = doc["state"]
+                _roll_usage_windows(loaded)
+                _usage_memory_state = loaded
+                _usage_storage_backend = "mongodb"
+                return _usage_memory_state
+            _usage_storage_backend = "mongodb"
+        except Exception as exc:
+            _last_mongo_connected = False
+            _last_mongo_error = str(exc)[:180]
+
+    path = _get_usage_store_path()
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("config"), dict):
+                _roll_usage_windows(raw)
+                _usage_memory_state = raw
+                if _usage_storage_backend != "mongodb":
+                    _usage_storage_backend = "file"
+                return _usage_memory_state
+        except Exception:
+            pass
+
+    _usage_memory_state = _build_default_usage_state()
+    if check_mongo_connection():
+        _usage_storage_backend = "mongodb"
+    else:
+        _usage_storage_backend = "file"
+    return _usage_memory_state
+
+
+def _persist_usage_state(state: Dict[str, Any]) -> str:
+    global _usage_memory_state, _usage_storage_backend, _last_mongo_connected, _last_mongo_error
+    _usage_memory_state = state
+    saved_mongo = False
+    coll = _get_mongo_usage_collection()
+    if coll is not None:
+        try:
+            coll.update_one(
+                {"_id": _MONGO_USAGE_DOC_ID},
+                {
+                    "$set": {
+                        "state": state,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                },
+                upsert=True,
+            )
+            saved_mongo = True
+            _last_mongo_connected = True
+            _last_mongo_error = None
+        except Exception as exc:
+            _last_mongo_connected = False
+            _last_mongo_error = str(exc)[:180]
+
+    try:
+        path = _get_usage_store_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+    _usage_storage_backend = "mongodb" if saved_mongo else "file"
+    return _usage_storage_backend
+
+
+def _ensure_model_entry(state: Dict[str, Any], model_id: str) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    mid = (model_id or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    cfg = state.setdefault("config", {})
+    model_limits = cfg.setdefault("modelLimits", {})
+    if mid not in model_limits or not isinstance(model_limits[mid], dict):
+        model_limits[mid] = _default_limit_for_model(mid)
+    rule = model_limits[mid]
+    rpm_lim = max(0, int(rule.get("rpmLimit", 30)))
+    rpd_lim = max(0, int(rule.get("rpdLimit", 500)))
+
+    models_map = state.setdefault("models", {})
+    entry = models_map.get(mid)
+    if not isinstance(entry, dict):
+        entry = {
+            "modelId": mid,
+            "requestsThisMinute": 0,
+            "requestsToday": 0,
+            "promptTokensToday": 0,
+            "completionTokensToday": 0,
+            "reasoningTokensToday": 0,
+            "totalTokensToday": 0,
+            "totalRequestsAllTime": 0,
+            "lastUsedAt": None,
+        }
+        models_map[mid] = entry
+
+    return entry, {"rpmLimit": rpm_lim, "rpdLimit": rpd_lim}
+
+
+def _compute_window_timers() -> Tuple[int, int, str]:
+    now_ts = time.time()
+    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    day_str = now_dt.strftime("%Y-%m-%d")
+    minute_reset = max(1, 60 - int(now_ts % 60))
+    seconds_since_midnight = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+    day_reset = max(1, 86400 - seconds_since_midnight)
+    return minute_reset, day_reset, day_str
+
+
+def get_usage_snapshot(model_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    state = _load_usage_state()
+    known_ids = list(DEFAULT_MODEL_LIMITS.keys())
+    if model_ids:
+        for mid in model_ids:
+            if mid and mid not in known_ids:
+                known_ids.append(mid)
+    for mid in list(state.get("models", {}).keys()):
+        if mid not in known_ids:
+            known_ids.append(mid)
+
+    models_out: Dict[str, Any] = {}
+    for mid in known_ids:
+        entry, rule = _ensure_model_entry(state, mid)
+        models_out[mid] = {
+            "modelId": mid,
+            "requestsThisMinute": int(entry.get("requestsThisMinute", 0)),
+            "requestsToday": int(entry.get("requestsToday", 0)),
+            "rpmLimit": rule["rpmLimit"],
+            "rpdLimit": rule["rpdLimit"],
+            "promptTokensToday": int(entry.get("promptTokensToday", 0)),
+            "completionTokensToday": int(entry.get("completionTokensToday", 0)),
+            "reasoningTokensToday": int(entry.get("reasoningTokensToday", 0)),
+            "totalTokensToday": int(entry.get("totalTokensToday", 0)),
+            "totalRequestsAllTime": int(entry.get("totalRequestsAllTime", 0)),
+            "lastUsedAt": entry.get("lastUsedAt"),
+        }
+
+    min_reset, day_reset, day_str = _compute_window_timers()
+    g = state.get("global", {})
+    cfg = state.get("config", {})
+    return {
+        "config": {
+            "enabled": bool(cfg.get("enabled", True)),
+            "rpmLimit": int(cfg.get("rpmLimit", 60)),
+            "rpdLimit": int(cfg.get("rpdLimit", 1500)),
+            "tpmLimit": int(cfg.get("tpmLimit", 250000)),
+            "tpdLimit": int(cfg.get("tpdLimit", 2000000)),
+            "modelLimits": {
+                mid: {
+                    "rpmLimit": int(models_out[mid]["rpmLimit"]),
+                    "rpdLimit": int(models_out[mid]["rpdLimit"]),
+                }
+                for mid in models_out
+            },
+        },
+        "storageBackend": _usage_storage_backend if _usage_storage_backend in {"mongodb", "file"} else "file",
+        "updatedAt": state.get("updatedAt"),
+        "window": {
+            "currentDayUtc": day_str,
+            "minuteResetSeconds": min_reset,
+            "dayResetSeconds": day_reset,
+        },
+        "global": {
+            "requestsThisMinute": int(g.get("requestsThisMinute", 0)),
+            "requestsToday": int(g.get("requestsToday", 0)),
+            "tokensThisMinute": int(g.get("tokensThisMinute", 0)),
+            "tokensToday": int(g.get("tokensToday", 0)),
+            "totalRequestsAllTime": int(g.get("totalRequestsAllTime", 0)),
+        },
+        "models": models_out,
+    }
+
+
+def build_rate_limit_headers(model_id: str, retry_after: Optional[int] = None) -> Dict[str, str]:
+    state = _load_usage_state()
+    entry, rule = _ensure_model_entry(state, model_id)
+    min_reset, day_reset, _ = _compute_window_timers()
+    cfg = state.get("config", {})
+    g = state.get("global", {})
+
+    g_rpd = max(0, int(cfg.get("rpdLimit", 1500)))
+    g_rpm = max(0, int(cfg.get("rpmLimit", 60)))
+    g_tpd = max(0, int(cfg.get("tpdLimit", 2000000)))
+    m_rpd = max(0, int(rule["rpdLimit"]))
+    m_rpm = max(0, int(rule["rpmLimit"]))
+
+    rem_g_day = max(0, g_rpd - int(g.get("requestsToday", 0))) if g_rpd > 0 else 999999
+    rem_g_min = max(0, g_rpm - int(g.get("requestsThisMinute", 0))) if g_rpm > 0 else 999999
+    rem_m_day = max(0, m_rpd - int(entry.get("requestsToday", 0))) if m_rpd > 0 else 999999
+    rem_m_min = max(0, m_rpm - int(entry.get("requestsThisMinute", 0))) if m_rpm > 0 else 999999
+    rem_tok = max(0, g_tpd - int(g.get("tokensToday", 0))) if g_tpd > 0 else 999999
+
+    eff_limit_req = m_rpd if m_rpd > 0 else g_rpd
+    eff_rem_req = min(rem_g_day, rem_m_day, rem_g_min, rem_m_min)
+
+    headers: Dict[str, str] = {
+        "X-RateLimit-Limit-Requests": str(eff_limit_req),
+        "X-RateLimit-Remaining-Requests": str(max(0, eff_rem_req)),
+        "X-RateLimit-Reset-Requests": f"{min_reset}s",
+        "X-RateLimit-Limit-Tokens": str(g_tpd),
+        "X-RateLimit-Remaining-Tokens": str(max(0, rem_tok)),
+        "X-RateLimit-Reset-Tokens": f"{day_reset}s",
+        "X-RateLimit-Model": model_id,
+        "X-RateLimit-Model-Limit-Day": str(m_rpd),
+        "X-RateLimit-Model-Remaining-Day": str(max(0, rem_m_day)),
+        "X-RateLimit-Model-Limit-RPM": str(m_rpm),
+        "X-RateLimit-Model-Remaining-RPM": str(max(0, rem_m_min)),
+    }
+    if retry_after is not None and retry_after > 0:
+        headers["Retry-After"] = str(retry_after)
+    return headers
+
+
+def check_and_reserve_usage(
+    model_id: str, estimated_prompt_tokens: int = 0
+) -> Tuple[bool, Optional[Dict[str, Any]], Dict[str, str]]:
+    state = _load_usage_state()
+    entry, rule = _ensure_model_entry(state, model_id)
+    cfg = state.get("config", {})
+    g = state.get("global", {})
+    min_reset, day_reset, _ = _compute_window_timers()
+
+    if not cfg.get("enabled", True):
+        return True, None, build_rate_limit_headers(model_id)
+
+    g_rpm = int(cfg.get("rpmLimit", 60))
+    g_rpd = int(cfg.get("rpdLimit", 1500))
+    g_tpm = int(cfg.get("tpmLimit", 250000))
+    g_tpd = int(cfg.get("tpdLimit", 2000000))
+    m_rpm = int(rule["rpmLimit"])
+    m_rpd = int(rule["rpdLimit"])
+
+    if g_rpm > 0 and int(g.get("requestsThisMinute", 0)) >= g_rpm:
+        msg = f"Gateway RPM rate limit exceeded ({g_rpm} requests/min). Retry in {min_reset}s."
+        return False, {"message": msg, "retryAfter": min_reset, "scope": "gateway_rpm"}, build_rate_limit_headers(model_id, min_reset)
+
+    if g_rpd > 0 and int(g.get("requestsToday", 0)) >= g_rpd:
+        msg = f"Gateway daily request quota exceeded ({g_rpd} requests/day). Resets in {day_reset}s."
+        return False, {"message": msg, "retryAfter": day_reset, "scope": "gateway_rpd"}, build_rate_limit_headers(model_id, day_reset)
+
+    if m_rpm > 0 and int(entry.get("requestsThisMinute", 0)) >= m_rpm:
+        msg = f"Model '{model_id}' RPM limit exceeded ({m_rpm} requests/min). Retry in {min_reset}s."
+        return False, {"message": msg, "retryAfter": min_reset, "scope": "model_rpm"}, build_rate_limit_headers(model_id, min_reset)
+
+    if m_rpd > 0 and int(entry.get("requestsToday", 0)) >= m_rpd:
+        msg = f"Model '{model_id}' daily quota exceeded ({m_rpd} requests/day). Resets in {day_reset}s."
+        return False, {"message": msg, "retryAfter": day_reset, "scope": "model_rpd"}, build_rate_limit_headers(model_id, day_reset)
+
+    if g_tpm > 0 and int(g.get("tokensThisMinute", 0)) + estimated_prompt_tokens > g_tpm:
+        msg = f"Gateway TPM token limit exceeded ({g_tpm} tokens/min). Retry in {min_reset}s."
+        return False, {"message": msg, "retryAfter": min_reset, "scope": "gateway_tpm"}, build_rate_limit_headers(model_id, min_reset)
+
+    if g_tpd > 0 and int(g.get("tokensToday", 0)) + estimated_prompt_tokens > g_tpd:
+        msg = f"Gateway daily token quota exceeded ({g_tpd} tokens/day). Resets in {day_reset}s."
+        return False, {"message": msg, "retryAfter": day_reset, "scope": "gateway_tpd"}, build_rate_limit_headers(model_id, day_reset)
+
+    return True, None, build_rate_limit_headers(model_id)
+
+
+def record_completed_usage(
+    model_id: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    reasoning_tokens: int = 0,
+) -> Dict[str, str]:
+    state = _load_usage_state()
+    entry, _ = _ensure_model_entry(state, model_id)
+    g = state.setdefault("global", {})
+
+    p_tok = max(0, int(prompt_tokens))
+    c_tok = max(0, int(completion_tokens))
+    r_tok = max(0, int(reasoning_tokens))
+    total_tok = p_tok + c_tok + r_tok
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    g["requestsThisMinute"] = int(g.get("requestsThisMinute", 0)) + 1
+    g["requestsToday"] = int(g.get("requestsToday", 0)) + 1
+    g["tokensThisMinute"] = int(g.get("tokensThisMinute", 0)) + total_tok
+    g["tokensToday"] = int(g.get("tokensToday", 0)) + total_tok
+    g["totalRequestsAllTime"] = int(g.get("totalRequestsAllTime", 0)) + 1
+
+    entry["requestsThisMinute"] = int(entry.get("requestsThisMinute", 0)) + 1
+    entry["requestsToday"] = int(entry.get("requestsToday", 0)) + 1
+    entry["promptTokensToday"] = int(entry.get("promptTokensToday", 0)) + p_tok
+    entry["completionTokensToday"] = int(entry.get("completionTokensToday", 0)) + c_tok
+    entry["reasoningTokensToday"] = int(entry.get("reasoningTokensToday", 0)) + r_tok
+    entry["totalTokensToday"] = int(entry.get("totalTokensToday", 0)) + total_tok
+    entry["totalRequestsAllTime"] = int(entry.get("totalRequestsAllTime", 0)) + 1
+    entry["lastUsedAt"] = now_iso
+
+    _persist_usage_state(state)
+    return build_rate_limit_headers(model_id)
+
+
+def update_usage_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    state = _load_usage_state()
+    cfg = state.setdefault("config", {})
+    if "enabled" in payload and payload["enabled"] is not None:
+        cfg["enabled"] = bool(payload["enabled"])
+    for key in ("rpmLimit", "rpdLimit", "tpmLimit", "tpdLimit"):
+        if key in payload and payload[key] is not None:
+            try:
+                cfg[key] = max(0, int(payload[key]))
+            except (ValueError, TypeError):
+                pass
+
+    raw_model_limits = payload.get("modelLimits")
+    if isinstance(raw_model_limits, dict):
+        model_limits = cfg.setdefault("modelLimits", {})
+        for mid, mrule in raw_model_limits.items():
+            if isinstance(mrule, dict):
+                cur = model_limits.get(mid) or _default_limit_for_model(mid)
+                try:
+                    rpm_val = max(0, int(mrule.get("rpmLimit", cur["rpmLimit"])))
+                except (ValueError, TypeError):
+                    rpm_val = cur["rpmLimit"]
+                try:
+                    rpd_val = max(0, int(mrule.get("rpdLimit", cur["rpdLimit"])))
+                except (ValueError, TypeError):
+                    rpd_val = cur["rpdLimit"]
+                model_limits[str(mid).strip()] = {"rpmLimit": rpm_val, "rpdLimit": rpd_val}
+
+    state["updatedAt"] = datetime.now(timezone.utc).isoformat()
+    _persist_usage_state(state)
+    return get_usage_snapshot()
+
+
+def reset_usage_counters() -> Dict[str, Any]:
+    state = _load_usage_state()
+    g = state.setdefault("global", {})
+    g["requestsThisMinute"] = 0
+    g["requestsToday"] = 0
+    g["tokensThisMinute"] = 0
+    g["tokensToday"] = 0
+
+    for entry in state.get("models", {}).values():
+        if isinstance(entry, dict):
+            entry["requestsThisMinute"] = 0
+            entry["requestsToday"] = 0
+            entry["promptTokensToday"] = 0
+            entry["completionTokensToday"] = 0
+            entry["reasoningTokensToday"] = 0
+            entry["totalTokensToday"] = 0
+
+    state["updatedAt"] = datetime.now(timezone.utc).isoformat()
+    _persist_usage_state(state)
+    return get_usage_snapshot()

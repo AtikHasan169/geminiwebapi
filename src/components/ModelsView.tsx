@@ -1,13 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Check, Copy, Play, RefreshCw, Search } from 'lucide-react';
 import { SyntaxCodeBlock } from './SyntaxCodeBlock.tsx';
-import type { PresetKey, PublicModelInfo } from '../types.ts';
+import type { PresetKey, PublicModelInfo, UsageSnapshot } from '../types.ts';
 
 interface ModelsViewProps {
   models: PublicModelInfo[];
   liveDiscovered: boolean;
   accountSlot: string;
   loading: boolean;
+  usageSnapshot: UsageSnapshot | null;
   onRefresh: () => void;
   onTestModel: (preset: PresetKey, modelId: string) => void;
 }
@@ -15,11 +16,18 @@ interface ModelsViewProps {
 type CategoryFilter = 'all' | 'flash' | 'pro' | 'thinking' | 'research';
 type SchemaTab = 'gateway' | 'openai' | 'claude' | 'gemini';
 
+function getQuotaBarColor(ratio: number): string {
+  if (ratio >= 0.95) return 'bg-red-600 dark:bg-red-500';
+  if (ratio >= 0.75) return 'bg-amber-500';
+  return 'bg-emerald-600 dark:bg-emerald-500';
+}
+
 export function ModelsView({
   models,
   liveDiscovered,
   accountSlot,
   loading,
+  usageSnapshot,
   onRefresh,
   onTestModel,
 }: ModelsViewProps) {
@@ -48,6 +56,7 @@ export function ModelsView({
           liveDiscovered,
           accountSlot,
           defaultModel,
+          usage: usageSnapshot || undefined,
         },
         null,
         2,
@@ -96,7 +105,7 @@ export function ModelsView({
       null,
       2,
     );
-  }, [schemaTab, models, liveDiscovered, accountSlot]);
+  }, [schemaTab, models, liveDiscovered, accountSlot, usageSnapshot]);
 
   async function handleCopySchema() {
     await navigator.clipboard.writeText(schemaJson);
@@ -105,13 +114,21 @@ export function ModelsView({
   }
 
   const liveCount = models.filter((m) => m.liveDiscovered).length;
+  const globalReqToday = usageSnapshot?.global.requestsToday ?? 0;
+  const globalRpdLimit = usageSnapshot?.config.rpdLimit ?? 1500;
+  const globalTokensToday = usageSnapshot?.global.tokensToday ?? 0;
+  const globalTpdLimit = usageSnapshot?.config.tpdLimit ?? 2_000_000;
+  const globalReqRatio =
+    globalRpdLimit > 0 ? Math.min(1, globalReqToday / globalRpdLimit) : 0;
 
   return (
     <div className="space-y-6">
       {/* KPI Overview Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Real Gemini Web Models</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Real Gemini Web Models
+          </div>
           <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
             {models.length}
           </div>
@@ -122,22 +139,44 @@ export function ModelsView({
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Registry Source</div>
-          <div className="mt-1 text-lg font-semibold text-slate-900 dark:text-white">
-            {liveDiscovered ? 'Live Account otAQ7b RPC' : 'Gemini Web Hex Catalog'}
+          <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+            <span>Gateway Daily Quota Usage</span>
+            <span className="font-mono tabular-nums">
+              {usageSnapshot?.config.enabled === false ? 'Monitoring Only' : '429 Enforced'}
+            </span>
           </div>
-          <div className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
-            {accountSlot ? `Account slot /u/${accountSlot}` : 'Default slot (/app)'}
+          <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
+            {globalReqToday.toLocaleString()} /{' '}
+            {globalRpdLimit > 0 ? globalRpdLimit.toLocaleString() : '∞'} req
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+            <div
+              className={`h-full transition-all ${getQuotaBarColor(globalReqRatio)}`}
+              style={{ width: `${Math.max(2, Math.round(globalReqRatio * 100))}%` }}
+            />
+          </div>
+          <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+            <span>
+              RPM: {usageSnapshot?.global.requestsThisMinute ?? 0}/
+              {usageSnapshot?.config.rpmLimit || '∞'}
+            </span>
+            <span>
+              Tokens: {globalTokensToday.toLocaleString()}/
+              {globalTpdLimit > 0 ? `${Math.round(globalTpdLimit / 1000)}k` : '∞'}
+            </span>
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Thinking Modes</div>
-          <div className="mt-1 font-mono text-lg font-bold text-emerald-600 dark:text-emerald-400">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Thinking Modes &amp; Source
+          </div>
+          <div className="mt-1 font-mono text-sm font-bold text-emerald-600 dark:text-emerald-400">
             off · auto · minimal · low · medium · high
           </div>
-          <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Real upstream reasoning trace extraction (firstCandidate[37][0][0])
+          <div className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+            {liveDiscovered ? 'Live Account otAQ7b RPC' : 'Gemini Web Hex Catalog'} ·{' '}
+            {accountSlot ? `/u/${accountSlot}` : '/app'}
           </div>
         </div>
       </div>
@@ -208,67 +247,109 @@ export function ModelsView({
           <>
             {/* Mobile Stacked Cards */}
             <div className="divide-y divide-slate-100 md:hidden dark:divide-slate-800">
-              {filteredModels.map((model) => (
-                <div key={model.id} className="space-y-2.5 p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                        {model.id}
+              {filteredModels.map((model) => {
+                const mUsage =
+                  model.usage || usageSnapshot?.models?.[model.id];
+                const reqToday = mUsage?.requestsToday ?? 0;
+                const rpdLimit =
+                  mUsage?.rpdLimit ??
+                  (model.category === 'research'
+                    ? 50
+                    : model.category === 'pro' || model.category === 'thinking'
+                      ? 150
+                      : 500);
+                const reqMin = mUsage?.requestsThisMinute ?? 0;
+                const rpmLimit =
+                  mUsage?.rpmLimit ??
+                  (model.category === 'research'
+                    ? 5
+                    : model.category === 'pro' || model.category === 'thinking'
+                      ? 15
+                      : 30);
+                const tokToday = mUsage?.totalTokensToday ?? 0;
+                const ratio = rpdLimit > 0 ? Math.min(1, reqToday / rpdLimit) : 0;
+
+                return (
+                  <div key={model.id} className="space-y-2.5 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {model.id}
+                        </div>
+                        <div className="mt-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                          {model.displayName}
+                        </div>
                       </div>
-                      <div className="mt-0.5 text-xs font-medium text-slate-700 dark:text-slate-300">
-                        {model.displayName}
+                      <span className="shrink-0 font-mono text-[11px] uppercase text-slate-500 dark:text-slate-400">
+                        {model.category}
+                      </span>
+                    </div>
+                    {model.description && (
+                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        {model.description}
+                      </p>
+                    )}
+                    <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'}
+                      {model.upstreamModelId ? ` · hex=${model.upstreamModelId}` : ''}
+                      {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
+                      {model.thinkingModes?.length
+                        ? ` · thinking=[${model.thinkingModes.join(', ')}]`
+                        : ''}
+                    </div>
+
+                    {/* Mobile Usage & Quota Progress Bar */}
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-[#090D16]">
+                      <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          Daily: {reqToday} / {rpdLimit > 0 ? rpdLimit : '∞'} req
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">
+                          RPM: {reqMin}/{rpmLimit > 0 ? rpmLimit : '∞'} · {tokToday.toLocaleString()} tok
+                        </span>
+                      </div>
+                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                        <div
+                          className={`h-full transition-all ${getQuotaBarColor(ratio)}`}
+                          style={{ width: `${Math.max(2, Math.round(ratio * 100))}%` }}
+                        />
                       </div>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] uppercase text-slate-500 dark:text-slate-400">
-                      {model.category}
-                    </span>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
+                      <button
+                        type="button"
+                        onClick={() => onTestModel('multipart', model.id)}
+                        className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      >
+                        <Play className="h-3 w-3" />
+                        <span>Multipart</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onTestModel('openai', model.id)}
+                        className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      >
+                        OpenAI
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onTestModel('claude', model.id)}
+                        className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      >
+                        Claude
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onTestModel('gemini', model.id)}
+                        className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                      >
+                        Gemini
+                      </button>
+                    </div>
                   </div>
-                  {model.description && (
-                    <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                      {model.description}
-                    </p>
-                  )}
-                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                    {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'}
-                    {model.upstreamModelId ? ` · hex=${model.upstreamModelId}` : ''}
-                    {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
-                    {model.thinkingModes?.length
-                      ? ` · thinking=[${model.thinkingModes.join(', ')}]`
-                      : ''}
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
-                    <button
-                      type="button"
-                      onClick={() => onTestModel('multipart', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                    >
-                      <Play className="h-3 w-3" />
-                      <span>Multipart</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onTestModel('openai', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                    >
-                      OpenAI
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onTestModel('claude', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                    >
-                      Claude
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onTestModel('gemini', model.id)}
-                      className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                    >
-                      Gemini
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Desktop Table */}
@@ -279,79 +360,125 @@ export function ModelsView({
                     <th className="px-5 py-3 font-semibold">Model ID</th>
                     <th className="px-4 py-3 font-semibold">Display Name &amp; Upstream ID</th>
                     <th className="px-4 py-3 font-semibold">Thinking Modes &amp; Source</th>
+                    <th className="px-4 py-3 font-semibold">Usage &amp; Quota</th>
                     <th className="px-5 py-3 text-right font-semibold">Test In Studio</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredModels.map((model) => (
-                    <tr
-                      key={model.id}
-                      className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
-                    >
-                      <td className="px-5 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        <div>{model.id}</div>
-                        {model.upstreamModelId && (
-                          <div className="mt-0.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                            hex: {model.upstreamModelId}
-                            {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
+                  {filteredModels.map((model) => {
+                    const mUsage =
+                      model.usage || usageSnapshot?.models?.[model.id];
+                    const reqToday = mUsage?.requestsToday ?? 0;
+                    const rpdLimit =
+                      mUsage?.rpdLimit ??
+                      (model.category === 'research'
+                        ? 50
+                        : model.category === 'pro' || model.category === 'thinking'
+                          ? 150
+                          : 500);
+                    const reqMin = mUsage?.requestsThisMinute ?? 0;
+                    const rpmLimit =
+                      mUsage?.rpmLimit ??
+                      (model.category === 'research'
+                        ? 5
+                        : model.category === 'pro' || model.category === 'thinking'
+                          ? 15
+                          : 30);
+                    const tokToday = mUsage?.totalTokensToday ?? 0;
+                    const ratio = rpdLimit > 0 ? Math.min(1, reqToday / rpdLimit) : 0;
+
+                    return (
+                      <tr
+                        key={model.id}
+                        className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <td className="px-5 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                          <div>{model.id}</div>
+                          {model.upstreamModelId && (
+                            <div className="mt-0.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                              hex: {model.upstreamModelId}
+                              {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="font-medium text-slate-800 dark:text-slate-200">
+                            {model.displayName}
                           </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-slate-800 dark:text-slate-200">
-                          {model.displayName}
-                        </div>
-                        {model.description && (
-                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                            {model.description}
+                          {model.description && (
+                            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {model.description}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                          <div className="font-sans text-xs font-medium text-slate-800 dark:text-slate-200">
+                            {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'} ·{' '}
+                            <span className="uppercase">{model.category}</span>
                           </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                        <div className="font-sans text-xs font-medium text-slate-800 dark:text-slate-200">
-                          {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'} ·{' '}
-                          <span className="uppercase">{model.category}</span>
-                        </div>
-                        <div className="mt-0.5">
-                          modes: {(model.thinkingModes || ['auto', 'high']).join(' | ')} (default:{' '}
-                          {model.defaultThinkingMode || 'auto'})
-                        </div>
-                      </td>
-                      <td className="px-5 py-3 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onTestModel('multipart', model.id)}
-                            className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                          >
-                            <Play className="h-3 w-3" />
-                            <span>Multipart</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onTestModel('openai', model.id)}
-                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                          >
-                            OpenAI
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onTestModel('claude', model.id)}
-                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                          >
-                            Claude
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onTestModel('gemini', model.id)}
-                            className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
-                          >
-                            Gemini
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+                          <div className="mt-0.5">
+                            modes: {(model.thinkingModes || ['auto', 'high']).join(' | ')} (default:{' '}
+                            {model.defaultThinkingMode || 'auto'})
+                          </div>
+                        </td>
+                        <td className="min-w-[210px] px-4 py-3 font-mono text-[11px] tabular-nums">
+                          <div className="flex items-center justify-between text-slate-800 dark:text-slate-200">
+                            <span className="font-semibold">
+                              {reqToday} / {rpdLimit > 0 ? rpdLimit : '∞'} day
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {rpdLimit > 0 ? `${Math.round(ratio * 100)}%` : 'Unlimited'}
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                            <div
+                              className={`h-full transition-all ${getQuotaBarColor(ratio)}`}
+                              style={{ width: `${Math.max(2, Math.round(ratio * 100))}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                            <span>
+                              RPM: {reqMin}/{rpmLimit > 0 ? rpmLimit : '∞'}
+                            </span>
+                            <span>{tokToday.toLocaleString()} tok today</span>
+                          </div>
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onTestModel('multipart', model.id)}
+                              className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            >
+                              <Play className="h-3 w-3" />
+                              <span>Multipart</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTestModel('openai', model.id)}
+                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            >
+                              OpenAI
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTestModel('claude', model.id)}
+                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            >
+                              Claude
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTestModel('gemini', model.id)}
+                              className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-emerald-500 hover:text-emerald-700 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-200 dark:hover:border-emerald-500 dark:hover:text-emerald-400"
+                            >
+                              Gemini
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

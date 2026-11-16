@@ -47,6 +47,8 @@ const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 const COOKIE_SALT = 'gemini-gateway-cookie-store-v1';
 const MONGO_DOC_ID = 'active_session';
 const MONGO_COLLECTION = 'cookie_sessions';
+const MONGO_USAGE_DOC_ID = 'gateway_usage_state';
+const MONGO_USAGE_COLLECTION = 'usage_limits';
 
 type CookieMode = 'header' | 'pair';
 type StorageBackend = 'mongodb' | 'file' | 'env' | 'none';
@@ -71,6 +73,63 @@ interface MongoSessionDocument {
   last_refreshed_at: string;
 }
 
+interface ModelLimitRule {
+  rpmLimit: number;
+  rpdLimit: number;
+}
+
+interface UsageLimitsConfig {
+  enabled: boolean;
+  rpmLimit: number;
+  rpdLimit: number;
+  tpmLimit: number;
+  tpdLimit: number;
+  modelLimits: Record<string, ModelLimitRule>;
+}
+
+interface StoredModelUsage {
+  modelId: string;
+  requestsThisMinute: number;
+  requestsToday: number;
+  promptTokensToday: number;
+  completionTokensToday: number;
+  reasoningTokensToday: number;
+  totalTokensToday: number;
+  totalRequestsAllTime: number;
+  lastUsedAt: string | null;
+}
+
+interface StoredUsageState {
+  config: UsageLimitsConfig;
+  updatedAt: string | null;
+  dayUtc: string;
+  minuteSlot: number;
+  global: {
+    requestsThisMinute: number;
+    requestsToday: number;
+    tokensThisMinute: number;
+    tokensToday: number;
+    totalRequestsAllTime: number;
+  };
+  models: Record<string, StoredModelUsage>;
+}
+
+interface MongoUsageDocument {
+  _id: string;
+  state: StoredUsageState;
+  updated_at: string;
+}
+
+const DEFAULT_MODEL_LIMITS: Record<string, ModelLimitRule> = {
+  'gemini-2.5-flash': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-2.5-pro': { rpmLimit: 15, rpdLimit: 150 },
+  'gemini-2.5-flash-thinking': { rpmLimit: 15, rpdLimit: 200 },
+  'gemini-3.0-flash': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-3.0-pro': { rpmLimit: 15, rpdLimit: 150 },
+  'gemini-3.0-flash-thinking': { rpmLimit: 15, rpdLimit: 200 },
+  'gemini-deep-research': { rpmLimit: 5, rpdLimit: 50 },
+};
+
 let memoryCookieStore: StoredCookies | null = null;
 let memoryStorageBackend: StorageBackend = 'none';
 let cachedModelsEntry: {
@@ -78,6 +137,9 @@ let cachedModelsEntry: {
   fetchedAt: number;
   models: PublicModelInfo[];
 } | null = null;
+
+let usageMemoryState: StoredUsageState | null = null;
+let usageStorageBackend: 'mongodb' | 'file' = 'file';
 
 let mongoClient: MongoClient | null = null;
 let mongoClientUri = '';
@@ -135,6 +197,11 @@ function getSigningKey(): string {
 function getCookieStorePath(): string {
   const configured = cleanEnvValue(process.env.COOKIE_STORE_PATH);
   return configured || path.join(os.tmpdir(), 'gemini_cookie_store.enc');
+}
+
+function getUsageStorePath(): string {
+  const configured = cleanEnvValue(process.env.USAGE_STORE_PATH);
+  return configured || path.join(os.tmpdir(), 'gemini_usage_store.json');
 }
 
 function deriveEncryptionKey(): Buffer {
@@ -223,7 +290,7 @@ function getMongoDbName(uri = ''): string {
   return 'gemini_gateway';
 }
 
-async function getMongoCollection() {
+async function getMongoDb() {
   const uri = getMongoUri();
   if (!uri) {
     lastMongoConnected = false;
@@ -246,7 +313,7 @@ async function getMongoCollection() {
     const db = mongoClient.db(getMongoDbName(uri));
     lastMongoConnected = true;
     lastMongoError = null;
-    return db.collection<MongoSessionDocument>(MONGO_COLLECTION);
+    return db;
   } catch (err) {
     lastMongoConnected = false;
     lastMongoError = ((err as Error).message || 'MongoDB connection failed').slice(0, 180);
@@ -254,12 +321,23 @@ async function getMongoCollection() {
   }
 }
 
+async function getMongoCollection() {
+  const db = await getMongoDb();
+  if (!db) return null;
+  return db.collection<MongoSessionDocument>(MONGO_COLLECTION);
+}
+
+async function getMongoUsageCollection() {
+  const db = await getMongoDb();
+  if (!db) return null;
+  return db.collection<MongoUsageDocument>(MONGO_USAGE_COLLECTION);
+}
+
 async function checkMongoConnection(): Promise<boolean> {
-  const coll = await getMongoCollection();
-  if (!coll) return false;
+  const db = await getMongoDb();
+  if (!db) return false;
   try {
-    await coll.dbName;
-    await mongoClient?.db(getMongoDbName()).command({ ping: 1 });
+    await db.command({ ping: 1 });
     lastMongoConnected = true;
     lastMongoError = null;
     return true;
@@ -268,6 +346,517 @@ async function checkMongoConnection(): Promise<boolean> {
     lastMongoError = ((err as Error).message || 'MongoDB ping failed').slice(0, 180);
     return false;
   }
+}
+
+// ============================================================================
+// Gateway Usage Limits & Per-Model Quota Tracking (MongoDB + Local Disk)
+// ============================================================================
+
+function getDefaultLimitForModel(modelId: string): ModelLimitRule {
+  const key = (modelId || '').trim().toLowerCase();
+  if (DEFAULT_MODEL_LIMITS[key]) {
+    return { ...DEFAULT_MODEL_LIMITS[key] };
+  }
+  if (key.includes('research') || key.includes('deep')) {
+    return { rpmLimit: 5, rpdLimit: 50 };
+  }
+  if (key.includes('pro') || key.includes('thinking')) {
+    return { rpmLimit: 15, rpdLimit: 150 };
+  }
+  return { rpmLimit: 30, rpdLimit: 500 };
+}
+
+function getCurrentDayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getCurrentMinuteSlot(): number {
+  return Math.floor(Date.now() / 60_000);
+}
+
+function computeWindowTimers(): {
+  minuteResetSeconds: number;
+  dayResetSeconds: number;
+  currentDayUtc: string;
+} {
+  const now = new Date();
+  const minuteResetSeconds = Math.max(1, 60 - now.getUTCSeconds());
+  const secondsSinceMidnight =
+    now.getUTCHours() * 3600 + now.getUTCMinutes() * 60 + now.getUTCSeconds();
+  const dayResetSeconds = Math.max(1, 86400 - secondsSinceMidnight);
+  return {
+    minuteResetSeconds,
+    dayResetSeconds,
+    currentDayUtc: now.toISOString().slice(0, 10),
+  };
+}
+
+function buildDefaultUsageState(): StoredUsageState {
+  const modelLimits: Record<string, ModelLimitRule> = {};
+  for (const [k, v] of Object.entries(DEFAULT_MODEL_LIMITS)) {
+    modelLimits[k] = { ...v };
+  }
+  return {
+    config: {
+      enabled: true,
+      rpmLimit: Number(process.env.RATE_LIMIT_RPM) || 60,
+      rpdLimit: Number(process.env.RATE_LIMIT_RPD) || 1500,
+      tpmLimit: Number(process.env.RATE_LIMIT_TPM) || 250000,
+      tpdLimit: Number(process.env.RATE_LIMIT_TPD) || 2000000,
+      modelLimits,
+    },
+    updatedAt: null,
+    dayUtc: getCurrentDayUtc(),
+    minuteSlot: getCurrentMinuteSlot(),
+    global: {
+      requestsThisMinute: 0,
+      requestsToday: 0,
+      tokensThisMinute: 0,
+      tokensToday: 0,
+      totalRequestsAllTime: 0,
+    },
+    models: {},
+  };
+}
+
+function rollUsageWindows(state: StoredUsageState): boolean {
+  const dayStr = getCurrentDayUtc();
+  const minSlot = getCurrentMinuteSlot();
+  let changed = false;
+
+  if (!state.config) {
+    state.config = buildDefaultUsageState().config;
+  }
+  if (!state.config.modelLimits) {
+    state.config.modelLimits = {};
+  }
+  for (const [mid, mdef] of Object.entries(DEFAULT_MODEL_LIMITS)) {
+    if (!state.config.modelLimits[mid]) {
+      state.config.modelLimits[mid] = { ...mdef };
+    }
+  }
+  if (!state.global) {
+    state.global = {
+      requestsThisMinute: 0,
+      requestsToday: 0,
+      tokensThisMinute: 0,
+      tokensToday: 0,
+      totalRequestsAllTime: 0,
+    };
+  }
+  if (!state.models) {
+    state.models = {};
+  }
+
+  if (state.dayUtc !== dayStr) {
+    state.dayUtc = dayStr;
+    state.minuteSlot = minSlot;
+    state.global.requestsToday = 0;
+    state.global.tokensToday = 0;
+    state.global.requestsThisMinute = 0;
+    state.global.tokensThisMinute = 0;
+    for (const mrec of Object.values(state.models)) {
+      mrec.requestsToday = 0;
+      mrec.requestsThisMinute = 0;
+      mrec.promptTokensToday = 0;
+      mrec.completionTokensToday = 0;
+      mrec.reasoningTokensToday = 0;
+      mrec.totalTokensToday = 0;
+    }
+    changed = true;
+  } else if (state.minuteSlot !== minSlot) {
+    state.minuteSlot = minSlot;
+    state.global.requestsThisMinute = 0;
+    state.global.tokensThisMinute = 0;
+    for (const mrec of Object.values(state.models)) {
+      mrec.requestsThisMinute = 0;
+    }
+    changed = true;
+  }
+  return changed;
+}
+
+async function loadUsageState(): Promise<StoredUsageState> {
+  if (usageMemoryState) {
+    rollUsageWindows(usageMemoryState);
+    return usageMemoryState;
+  }
+
+  const coll = await getMongoUsageCollection();
+  if (coll) {
+    try {
+      const doc = await coll.findOne({ _id: MONGO_USAGE_DOC_ID });
+      lastMongoConnected = true;
+      lastMongoError = null;
+      if (doc?.state && typeof doc.state === 'object') {
+        rollUsageWindows(doc.state);
+        usageMemoryState = doc.state;
+        usageStorageBackend = 'mongodb';
+        return usageMemoryState;
+      }
+      usageStorageBackend = 'mongodb';
+    } catch (err) {
+      lastMongoConnected = false;
+      lastMongoError = ((err as Error).message || 'MongoDB usage read failed').slice(0, 180);
+    }
+  }
+
+  try {
+    const raw = await fs.readFile(getUsageStorePath(), 'utf8');
+    const parsed = JSON.parse(raw) as StoredUsageState;
+    if (parsed && typeof parsed === 'object' && parsed.config) {
+      rollUsageWindows(parsed);
+      usageMemoryState = parsed;
+      if (usageStorageBackend !== 'mongodb') {
+        usageStorageBackend = 'file';
+      }
+      return usageMemoryState;
+    }
+  } catch {
+    // Ignore missing file
+  }
+
+  usageMemoryState = buildDefaultUsageState();
+  usageStorageBackend = (await checkMongoConnection()) ? 'mongodb' : 'file';
+  return usageMemoryState;
+}
+
+async function persistUsageState(state: StoredUsageState): Promise<'mongodb' | 'file'> {
+  usageMemoryState = state;
+  let savedMongo = false;
+  const coll = await getMongoUsageCollection();
+  if (coll) {
+    try {
+      await coll.updateOne(
+        { _id: MONGO_USAGE_DOC_ID },
+        {
+          $set: {
+            state,
+            updated_at: new Date().toISOString(),
+          },
+        },
+        { upsert: true },
+      );
+      savedMongo = true;
+      lastMongoConnected = true;
+      lastMongoError = null;
+    } catch (err) {
+      lastMongoConnected = false;
+      lastMongoError = ((err as Error).message || 'MongoDB usage write failed').slice(0, 180);
+    }
+  }
+
+  try {
+    const storePath = getUsageStorePath();
+    await fs.mkdir(path.dirname(storePath), { recursive: true });
+    await fs.writeFile(storePath, JSON.stringify(state), 'utf8');
+  } catch {
+    // Ignore local disk write error
+  }
+
+  usageStorageBackend = savedMongo ? 'mongodb' : 'file';
+  return usageStorageBackend;
+}
+
+function ensureModelEntry(
+  state: StoredUsageState,
+  modelId: string,
+): { entry: StoredModelUsage; rule: ModelLimitRule } {
+  const mid = (modelId || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+  if (!state.config.modelLimits[mid]) {
+    state.config.modelLimits[mid] = getDefaultLimitForModel(mid);
+  }
+  const rule = {
+    rpmLimit: Math.max(0, Number(state.config.modelLimits[mid].rpmLimit ?? 30)),
+    rpdLimit: Math.max(0, Number(state.config.modelLimits[mid].rpdLimit ?? 500)),
+  };
+
+  if (!state.models[mid]) {
+    state.models[mid] = {
+      modelId: mid,
+      requestsThisMinute: 0,
+      requestsToday: 0,
+      promptTokensToday: 0,
+      completionTokensToday: 0,
+      reasoningTokensToday: 0,
+      totalTokensToday: 0,
+      totalRequestsAllTime: 0,
+      lastUsedAt: null,
+    };
+  }
+  return { entry: state.models[mid], rule };
+}
+
+async function getUsageSnapshot(modelIds?: string[]) {
+  const state = await loadUsageState();
+  const knownIds = new Set<string>(Object.keys(DEFAULT_MODEL_LIMITS));
+  for (const mid of modelIds || []) {
+    if (mid) knownIds.add(mid);
+  }
+  for (const mid of Object.keys(state.models)) {
+    if (mid) knownIds.add(mid);
+  }
+
+  const modelsOut: Record<
+    string,
+    StoredModelUsage & { rpmLimit: number; rpdLimit: number }
+  > = {};
+  for (const mid of knownIds) {
+    const { entry, rule } = ensureModelEntry(state, mid);
+    modelsOut[mid] = {
+      modelId: mid,
+      requestsThisMinute: Number(entry.requestsThisMinute || 0),
+      requestsToday: Number(entry.requestsToday || 0),
+      rpmLimit: rule.rpmLimit,
+      rpdLimit: rule.rpdLimit,
+      promptTokensToday: Number(entry.promptTokensToday || 0),
+      completionTokensToday: Number(entry.completionTokensToday || 0),
+      reasoningTokensToday: Number(entry.reasoningTokensToday || 0),
+      totalTokensToday: Number(entry.totalTokensToday || 0),
+      totalRequestsAllTime: Number(entry.totalRequestsAllTime || 0),
+      lastUsedAt: entry.lastUsedAt || null,
+    };
+  }
+
+  const windowTimers = computeWindowTimers();
+  return {
+    config: {
+      enabled: Boolean(state.config.enabled),
+      rpmLimit: Number(state.config.rpmLimit || 60),
+      rpdLimit: Number(state.config.rpdLimit || 1500),
+      tpmLimit: Number(state.config.tpmLimit || 250000),
+      tpdLimit: Number(state.config.tpdLimit || 2000000),
+      modelLimits: Object.fromEntries(
+        Object.entries(modelsOut).map(([mid, m]) => [
+          mid,
+          { rpmLimit: m.rpmLimit, rpdLimit: m.rpdLimit },
+        ]),
+      ),
+    },
+    storageBackend: usageStorageBackend,
+    updatedAt: state.updatedAt,
+    window: windowTimers,
+    global: {
+      requestsThisMinute: Number(state.global.requestsThisMinute || 0),
+      requestsToday: Number(state.global.requestsToday || 0),
+      tokensThisMinute: Number(state.global.tokensThisMinute || 0),
+      tokensToday: Number(state.global.tokensToday || 0),
+      totalRequestsAllTime: Number(state.global.totalRequestsAllTime || 0),
+    },
+    models: modelsOut,
+  };
+}
+
+async function buildRateLimitHeaders(
+  modelId: string,
+  retryAfter?: number,
+): Promise<Record<string, string>> {
+  const state = await loadUsageState();
+  const { entry, rule } = ensureModelEntry(state, modelId);
+  const { minuteResetSeconds, dayResetSeconds } = computeWindowTimers();
+  const cfg = state.config;
+  const g = state.global;
+
+  const gRpd = Math.max(0, Number(cfg.rpdLimit || 1500));
+  const gRpm = Math.max(0, Number(cfg.rpmLimit || 60));
+  const gTpd = Math.max(0, Number(cfg.tpdLimit || 2000000));
+  const mRpd = Math.max(0, rule.rpdLimit);
+  const mRpm = Math.max(0, rule.rpmLimit);
+
+  const remGDay = gRpd > 0 ? Math.max(0, gRpd - Number(g.requestsToday || 0)) : 999999;
+  const remGMin = gRpm > 0 ? Math.max(0, gRpm - Number(g.requestsThisMinute || 0)) : 999999;
+  const remMDay = mRpd > 0 ? Math.max(0, mRpd - Number(entry.requestsToday || 0)) : 999999;
+  const remMMin = mRpm > 0 ? Math.max(0, mRpm - Number(entry.requestsThisMinute || 0)) : 999999;
+  const remTok = gTpd > 0 ? Math.max(0, gTpd - Number(g.tokensToday || 0)) : 999999;
+
+  const effLimitReq = mRpd > 0 ? mRpd : gRpd;
+  const effRemReq = Math.min(remGDay, remMDay, remGMin, remMMin);
+
+  const headers: Record<string, string> = {
+    'X-RateLimit-Limit-Requests': String(effLimitReq),
+    'X-RateLimit-Remaining-Requests': String(Math.max(0, effRemReq)),
+    'X-RateLimit-Reset-Requests': `${minuteResetSeconds}s`,
+    'X-RateLimit-Limit-Tokens': String(gTpd),
+    'X-RateLimit-Remaining-Tokens': String(Math.max(0, remTok)),
+    'X-RateLimit-Reset-Tokens': `${dayResetSeconds}s`,
+    'X-RateLimit-Model': modelId,
+    'X-RateLimit-Model-Limit-Day': String(mRpd),
+    'X-RateLimit-Model-Remaining-Day': String(Math.max(0, remMDay)),
+    'X-RateLimit-Model-Limit-RPM': String(mRpm),
+    'X-RateLimit-Model-Remaining-RPM': String(Math.max(0, remMMin)),
+  };
+  if (retryAfter && retryAfter > 0) {
+    headers['Retry-After'] = String(retryAfter);
+  }
+  return headers;
+}
+
+function applyHeadersToRes(res: Response, headers: Record<string, string>) {
+  for (const [k, v] of Object.entries(headers)) {
+    res.setHeader(k, v);
+  }
+}
+
+async function checkAndReserveUsage(
+  modelId: string,
+  estimatedPromptTokens = 0,
+): Promise<{
+  allowed: boolean;
+  errorInfo?: { message: string; retryAfter: number; scope: string };
+  headers: Record<string, string>;
+}> {
+  const state = await loadUsageState();
+  const { entry, rule } = ensureModelEntry(state, modelId);
+  const { minuteResetSeconds, dayResetSeconds } = computeWindowTimers();
+  const cfg = state.config;
+  const g = state.global;
+
+  if (!cfg.enabled) {
+    return { allowed: true, headers: await buildRateLimitHeaders(modelId) };
+  }
+
+  const gRpm = Number(cfg.rpmLimit || 0);
+  const gRpd = Number(cfg.rpdLimit || 0);
+  const gTpm = Number(cfg.tpmLimit || 0);
+  const gTpd = Number(cfg.tpdLimit || 0);
+  const mRpm = rule.rpmLimit;
+  const mRpd = rule.rpdLimit;
+
+  if (gRpm > 0 && Number(g.requestsThisMinute || 0) >= gRpm) {
+    const message = `Gateway RPM rate limit exceeded (${gRpm} requests/min). Retry in ${minuteResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: minuteResetSeconds, scope: 'gateway_rpm' },
+      headers: await buildRateLimitHeaders(modelId, minuteResetSeconds),
+    };
+  }
+  if (gRpd > 0 && Number(g.requestsToday || 0) >= gRpd) {
+    const message = `Gateway daily request quota exceeded (${gRpd} requests/day). Resets in ${dayResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: dayResetSeconds, scope: 'gateway_rpd' },
+      headers: await buildRateLimitHeaders(modelId, dayResetSeconds),
+    };
+  }
+  if (mRpm > 0 && Number(entry.requestsThisMinute || 0) >= mRpm) {
+    const message = `Model '${modelId}' RPM limit exceeded (${mRpm} requests/min). Retry in ${minuteResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: minuteResetSeconds, scope: 'model_rpm' },
+      headers: await buildRateLimitHeaders(modelId, minuteResetSeconds),
+    };
+  }
+  if (mRpd > 0 && Number(entry.requestsToday || 0) >= mRpd) {
+    const message = `Model '${modelId}' daily quota exceeded (${mRpd} requests/day). Resets in ${dayResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: dayResetSeconds, scope: 'model_rpd' },
+      headers: await buildRateLimitHeaders(modelId, dayResetSeconds),
+    };
+  }
+  if (gTpm > 0 && Number(g.tokensThisMinute || 0) + estimatedPromptTokens > gTpm) {
+    const message = `Gateway TPM token limit exceeded (${gTpm} tokens/min). Retry in ${minuteResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: minuteResetSeconds, scope: 'gateway_tpm' },
+      headers: await buildRateLimitHeaders(modelId, minuteResetSeconds),
+    };
+  }
+  if (gTpd > 0 && Number(g.tokensToday || 0) + estimatedPromptTokens > gTpd) {
+    const message = `Gateway daily token quota exceeded (${gTpd} tokens/day). Resets in ${dayResetSeconds}s.`;
+    return {
+      allowed: false,
+      errorInfo: { message, retryAfter: dayResetSeconds, scope: 'gateway_tpd' },
+      headers: await buildRateLimitHeaders(modelId, dayResetSeconds),
+    };
+  }
+
+  return { allowed: true, headers: await buildRateLimitHeaders(modelId) };
+}
+
+async function recordCompletedUsage(
+  modelId: string,
+  promptTokens: number,
+  completionTokens: number,
+  reasoningTokens = 0,
+): Promise<Record<string, string>> {
+  const state = await loadUsageState();
+  const { entry } = ensureModelEntry(state, modelId);
+
+  const pTok = Math.max(0, Math.floor(promptTokens));
+  const cTok = Math.max(0, Math.floor(completionTokens));
+  const rTok = Math.max(0, Math.floor(reasoningTokens));
+  const totalTok = pTok + cTok + rTok;
+  const nowIso = new Date().toISOString();
+
+  state.global.requestsThisMinute = Number(state.global.requestsThisMinute || 0) + 1;
+  state.global.requestsToday = Number(state.global.requestsToday || 0) + 1;
+  state.global.tokensThisMinute = Number(state.global.tokensThisMinute || 0) + totalTok;
+  state.global.tokensToday = Number(state.global.tokensToday || 0) + totalTok;
+  state.global.totalRequestsAllTime = Number(state.global.totalRequestsAllTime || 0) + 1;
+
+  entry.requestsThisMinute = Number(entry.requestsThisMinute || 0) + 1;
+  entry.requestsToday = Number(entry.requestsToday || 0) + 1;
+  entry.promptTokensToday = Number(entry.promptTokensToday || 0) + pTok;
+  entry.completionTokensToday = Number(entry.completionTokensToday || 0) + cTok;
+  entry.reasoningTokensToday = Number(entry.reasoningTokensToday || 0) + rTok;
+  entry.totalTokensToday = Number(entry.totalTokensToday || 0) + totalTok;
+  entry.totalRequestsAllTime = Number(entry.totalRequestsAllTime || 0) + 1;
+  entry.lastUsedAt = nowIso;
+
+  await persistUsageState(state);
+  return buildRateLimitHeaders(modelId);
+}
+
+async function updateUsageConfig(payload: Record<string, unknown>) {
+  const state = await loadUsageState();
+  if (typeof payload.enabled === 'boolean') {
+    state.config.enabled = payload.enabled;
+  }
+  for (const key of ['rpmLimit', 'rpdLimit', 'tpmLimit', 'tpdLimit'] as const) {
+    if (payload[key] !== undefined && payload[key] !== null) {
+      const parsed = Number(payload[key]);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        state.config[key] = Math.floor(parsed);
+      }
+    }
+  }
+  if (payload.modelLimits && typeof payload.modelLimits === 'object') {
+    const rawMap = payload.modelLimits as Record<string, Record<string, unknown>>;
+    for (const [mid, mrule] of Object.entries(rawMap)) {
+      if (mrule && typeof mrule === 'object') {
+        const cur = state.config.modelLimits[mid] || getDefaultLimitForModel(mid);
+        const rpmVal = Number(mrule.rpmLimit ?? cur.rpmLimit);
+        const rpdVal = Number(mrule.rpdLimit ?? cur.rpdLimit);
+        state.config.modelLimits[mid.trim()] = {
+          rpmLimit: Number.isFinite(rpmVal) && rpmVal >= 0 ? Math.floor(rpmVal) : cur.rpmLimit,
+          rpdLimit: Number.isFinite(rpdVal) && rpdVal >= 0 ? Math.floor(rpdVal) : cur.rpdLimit,
+        };
+      }
+    }
+  }
+  state.updatedAt = new Date().toISOString();
+  await persistUsageState(state);
+  return getUsageSnapshot();
+}
+
+async function resetUsageCounters() {
+  const state = await loadUsageState();
+  state.global.requestsThisMinute = 0;
+  state.global.requestsToday = 0;
+  state.global.tokensThisMinute = 0;
+  state.global.tokensToday = 0;
+  for (const entry of Object.values(state.models)) {
+    entry.requestsThisMinute = 0;
+    entry.requestsToday = 0;
+    entry.promptTokensToday = 0;
+    entry.completionTokensToday = 0;
+    entry.reasoningTokensToday = 0;
+    entry.totalTokensToday = 0;
+  }
+  state.updatedAt = new Date().toISOString();
+  await persistUsageState(state);
+  return getUsageSnapshot();
 }
 
 function computeFingerprint(psid: string, authUser: string): string {
@@ -622,64 +1211,53 @@ async function persistRotatedIfNeeded(
   }).catch(() => {});
 }
 
-async function getAvailableModelsCached(): Promise<{
-  models: PublicModelInfo[];
-  liveDiscovered: boolean;
-  accountSlot: string;
-  defaultModel: string;
-  thinkingModes: typeof THINKING_MODES_CATALOG;
-}> {
+async function getAvailableModelsCached() {
   const active = await getActiveCookies();
-  if (!active) {
-    const fallbackModels = buildPublicModelList([]);
-    return {
-      models: fallbackModels,
-      liveDiscovered: false,
-      accountSlot: '',
-      defaultModel: fallbackModels[0]?.id || 'gemini-2.5-flash',
-      thinkingModes: THINKING_MODES_CATALOG,
-    };
-  }
+  let baseModels: PublicModelInfo[] = [];
+  let liveDiscovered = false;
+  let accountSlot = active?.authUser || '';
 
-  if (
+  if (!active) {
+    baseModels = buildPublicModelList([]);
+  } else if (
     cachedModelsEntry &&
     cachedModelsEntry.fingerprint === active.fingerprint &&
     Date.now() - cachedModelsEntry.fetchedAt < MODEL_CACHE_TTL_MS
   ) {
-    return {
-      models: cachedModelsEntry.models,
-      liveDiscovered: true,
-      accountSlot: active.authUser || '',
-      defaultModel: cachedModelsEntry.models[0]?.id || 'gemini-2.5-flash',
-      thinkingModes: THINKING_MODES_CATALOG,
-    };
+    baseModels = cachedModelsEntry.models;
+    liveDiscovered = true;
+  } else {
+    try {
+      const discovered = await discoverGeminiAccountModels(toCookieInput(active));
+      await persistRotatedIfNeeded(active, discovered.rotatedCookies);
+      cachedModelsEntry = {
+        fingerprint: active.fingerprint,
+        fetchedAt: Date.now(),
+        models: discovered.models,
+      };
+      baseModels = discovered.models;
+      liveDiscovered = true;
+      accountSlot = discovered.authUser || accountSlot;
+    } catch {
+      baseModels = buildPublicModelList([]);
+      liveDiscovered = false;
+    }
   }
 
-  try {
-    const discovered = await discoverGeminiAccountModels(toCookieInput(active));
-    await persistRotatedIfNeeded(active, discovered.rotatedCookies);
-    cachedModelsEntry = {
-      fingerprint: active.fingerprint,
-      fetchedAt: Date.now(),
-      models: discovered.models,
-    };
-    return {
-      models: discovered.models,
-      liveDiscovered: true,
-      accountSlot: active.authUser || '',
-      defaultModel: discovered.models[0]?.id || 'gemini-2.5-flash',
-      thinkingModes: THINKING_MODES_CATALOG,
-    };
-  } catch {
-    const fallbackModels = buildPublicModelList([]);
-    return {
-      models: fallbackModels,
-      liveDiscovered: false,
-      accountSlot: active.authUser || '',
-      defaultModel: fallbackModels[0]?.id || 'gemini-2.5-flash',
-      thinkingModes: THINKING_MODES_CATALOG,
-    };
-  }
+  const usageSnap = await getUsageSnapshot(baseModels.map((m) => m.id));
+  const enrichedModels = baseModels.map((m) => ({
+    ...m,
+    usage: usageSnap.models[m.id] || undefined,
+  }));
+
+  return {
+    models: enrichedModels,
+    liveDiscovered,
+    accountSlot,
+    defaultModel: enrichedModels[0]?.id || 'gemini-2.5-flash',
+    thinkingModes: THINKING_MODES_CATALOG,
+    usage: usageSnap,
+  };
 }
 
 function createSessionToken(): string {
@@ -893,7 +1471,6 @@ async function resolveImageUrlToInput(
     return { filename, mimeType: mime, buffer };
   }
 
-  // Also support raw base64 string directly
   const buffer = decodeBase64ToBuffer(trimmed, index);
   const mime = detectMimeFromBuffer(buffer, 'image/jpeg');
   const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
@@ -994,6 +1571,10 @@ async function createServer() {
       'Access-Control-Allow-Headers',
       'Authorization, X-API-Key, x-api-key, x-goog-api-key, anthropic-version, anthropic-beta, X-Admin-Token, Content-Type',
     );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Retry-After, X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, X-RateLimit-Reset-Requests, X-RateLimit-Limit-Tokens, X-RateLimit-Remaining-Tokens, X-RateLimit-Reset-Tokens, X-RateLimit-Model, X-RateLimit-Model-Limit-Day, X-RateLimit-Model-Remaining-Day, X-RateLimit-Model-Limit-RPM, X-RateLimit-Model-Remaining-RPM',
+    );
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -1051,6 +1632,23 @@ async function createServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/usage', async (_req, res) => {
+    res.json(await getUsageSnapshot());
+  });
+
+  app.get('/api/admin/usage', requireAdminAuth, async (_req, res) => {
+    res.json(await getUsageSnapshot());
+  });
+
+  app.post('/api/admin/usage/config', requireAdminAuth, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    res.json(await updateUsageConfig(body));
+  });
+
+  app.post('/api/admin/usage/reset', requireAdminAuth, async (_req, res) => {
+    res.json(await resetUsageCounters());
+  });
+
   app.get('/api/models', async (req, res) => {
     if (req.query.refresh === '1') {
       cachedModelsEntry = null;
@@ -1089,7 +1687,6 @@ async function createServer() {
     );
     const rawAuthUser = typeof req.body?.auth_user === 'string' ? req.body.auth_user.trim() : '';
 
-    // Auto-detect if user pasted a full Cookie header or JSON export into the 1PSID box
     if (
       !rawHeader &&
       (rawPsid.includes(';') ||
@@ -1391,7 +1988,6 @@ async function createServer() {
         }
 
         if (!isRawBinary) {
-          // Stage Base64 images passed via JSON body or form fields (images, files, images_base64, files_base64)
           const rawInlineCandidates = [
             req.body?.images,
             req.body?.files,
@@ -1423,6 +2019,19 @@ async function createServer() {
           }
         }
 
+        const estPromptTokens = estimateTokens(rawPrompt);
+        const rateCheck = await checkAndReserveUsage(requestedModel, estPromptTokens);
+        applyHeadersToRes(res, rateCheck.headers);
+        if (!rateCheck.allowed && rateCheck.errorInfo) {
+          res.status(429).json({
+            detail: rateCheck.errorInfo.message,
+            code: 'RATE_LIMIT_EXCEEDED',
+            scope: rateCheck.errorInfo.scope,
+            retry_after: rateCheck.errorInfo.retryAfter,
+          });
+          return;
+        }
+
         const webResult = await generateWithGeminiCookies({
           credentials: toCookieInput(activeCookies),
           prompt: rawPrompt,
@@ -1435,6 +2044,15 @@ async function createServer() {
           maxRetries: 3,
         });
         await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);
+
+        const postHeaders = await recordCompletedUsage(
+          webResult.model,
+          estPromptTokens,
+          estimateTokens(webResult.text),
+          webResult.thoughts ? estimateTokens(webResult.thoughts) : 0,
+        );
+        applyHeadersToRes(res, postHeaders);
+
         res.json({
           success: true,
           mode: fastMode ? 'fast_binary' : 'standard',
@@ -1596,6 +2214,20 @@ async function createServer() {
           ? true
           : requestedModel.toLowerCase().includes('thinking');
 
+      const promptTokens = estimateTokens(fullPrompt);
+      const rateCheck = await checkAndReserveUsage(requestedModel, promptTokens);
+      applyHeadersToRes(res, rateCheck.headers);
+      if (!rateCheck.allowed && rateCheck.errorInfo) {
+        res.status(429).json({
+          error: {
+            message: rateCheck.errorInfo.message,
+            type: 'rate_limit_exceeded',
+            code: 'rate_limit_exceeded',
+          },
+        });
+        return;
+      }
+
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
         prompt: fullPrompt,
@@ -1612,9 +2244,17 @@ async function createServer() {
 
       const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
       const created = Math.floor(Date.now() / 1000);
-      const promptTokens = estimateTokens(fullPrompt);
       const reasoningTokens = result.thoughts ? estimateTokens(result.thoughts) : 0;
-      const completionTokens = estimateTokens(result.text) + reasoningTokens;
+      const rawCompletionTokens = estimateTokens(result.text);
+      const completionTokens = rawCompletionTokens + reasoningTokens;
+
+      const postHeaders = await recordCompletedUsage(
+        result.model,
+        promptTokens,
+        rawCompletionTokens,
+        reasoningTokens,
+      );
+      applyHeadersToRes(res, postHeaders);
 
       if (body.stream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1892,6 +2532,20 @@ async function createServer() {
           ? true
           : requestedModel.toLowerCase().includes('thinking');
 
+      const inputTokens = estimateTokens(fullPrompt);
+      const rateCheck = await checkAndReserveUsage(requestedModel, inputTokens);
+      applyHeadersToRes(res, rateCheck.headers);
+      if (!rateCheck.allowed && rateCheck.errorInfo) {
+        res.status(429).json({
+          type: 'error',
+          error: {
+            type: 'rate_limit_error',
+            message: rateCheck.errorInfo.message,
+          },
+        });
+        return;
+      }
+
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
         prompt: fullPrompt,
@@ -1905,9 +2559,17 @@ async function createServer() {
       await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
 
       const messageId = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
-      const inputTokens = estimateTokens(fullPrompt);
-      const outputTokens =
-        estimateTokens(result.text) + (result.thoughts ? estimateTokens(result.thoughts) : 0);
+      const rawOutputTokens = estimateTokens(result.text);
+      const reasoningTokens = result.thoughts ? estimateTokens(result.thoughts) : 0;
+      const outputTokens = rawOutputTokens + reasoningTokens;
+
+      const postHeaders = await recordCompletedUsage(
+        result.model,
+        inputTokens,
+        rawOutputTokens,
+        reasoningTokens,
+      );
+      applyHeadersToRes(res, postHeaders);
 
       if (body.stream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -2247,6 +2909,20 @@ async function createServer() {
           ? true
           : requestedModel.toLowerCase().includes('thinking');
 
+      const promptTokens = estimateTokens(fullPrompt);
+      const rateCheck = await checkAndReserveUsage(requestedModel, promptTokens);
+      applyHeadersToRes(res, rateCheck.headers);
+      if (!rateCheck.allowed && rateCheck.errorInfo) {
+        res.status(429).json({
+          error: {
+            code: 429,
+            message: rateCheck.errorInfo.message,
+            status: 'RESOURCE_EXHAUSTED',
+          },
+        });
+        return;
+      }
+
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
         prompt: fullPrompt,
@@ -2261,9 +2937,16 @@ async function createServer() {
 
       await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
 
-      const promptTokens = estimateTokens(fullPrompt);
       const thoughtTokens = result.thoughts ? estimateTokens(result.thoughts) : 0;
       const outputTokens = estimateTokens(result.text);
+
+      const postHeaders = await recordCompletedUsage(
+        result.model,
+        promptTokens,
+        outputTokens,
+        thoughtTokens,
+      );
+      applyHeadersToRes(res, postHeaders);
 
       const partsList: Array<Record<string, unknown>> = [];
       if (result.thoughts) {
@@ -2363,7 +3046,7 @@ async function createServer() {
       const rotation = await rotateGoogleSessionCookies(toCookieInput(active));
       await persistRotatedIfNeeded(active, rotation.rotatedCookies, true);
     } catch {
-      // Background refresh failure is non-fatal; user can re-paste in Cookie Admin
+      // Background refresh failure is non-fatal
     } finally {
       keepAliveInFlight = false;
     }

@@ -594,6 +594,7 @@ interface PlaygroundViewProps {
   liveDiscovered: boolean;
   loadingModels: boolean;
   onRefreshModels: () => void;
+  onUsageUpdated?: () => void;
   launchSpec: PlaygroundLaunchSpec | null;
   clearSignal: number;
   apiKeyInput: string;
@@ -607,6 +608,7 @@ export function PlaygroundView({
   liveDiscovered,
   loadingModels,
   onRefreshModels,
+  onUsageUpdated,
   launchSpec,
   clearSignal,
   apiKeyInput,
@@ -1090,6 +1092,8 @@ export function PlaygroundView({
         thoughtsText,
         resolvedThinkingMode,
       });
+
+      onUsageUpdated?.();
 
       setHistory((prev) => [
         {
@@ -2356,6 +2360,42 @@ export function PlaygroundView({
               />
             ) : (
               <div className="space-y-3">
+                {(() => {
+                  const hMap = new Map(
+                    response.headers.map(([k, v]) => [k.toLowerCase(), v]),
+                  );
+                  const remReq = hMap.get('x-ratelimit-remaining-requests');
+                  const limReq = hMap.get('x-ratelimit-limit-requests');
+                  const modelDayRem = hMap.get('x-ratelimit-model-remaining-day');
+                  const modelDayLim = hMap.get('x-ratelimit-model-limit-day');
+                  const resetReq = hMap.get('x-ratelimit-reset-requests');
+                  const retryAfter = hMap.get('retry-after');
+                  if (!remReq && !modelDayRem && response.status !== 429) return null;
+                  return (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 font-mono text-[11px] tabular-nums ${
+                        response.status === 429
+                          ? 'border-red-300 bg-red-50 text-red-900 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-200'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-[#070B12] dark:text-slate-300'
+                      }`}
+                    >
+                      <span>
+                        {response.status === 429 ? '429 Rate Limit Triggered' : 'X-RateLimit'}:{' '}
+                        {remReq && limReq ? `Remaining ${remReq}/${limReq} req` : ''}
+                        {modelDayRem && modelDayLim
+                          ? ` · Model Daily ${modelDayRem}/${modelDayLim}`
+                          : ''}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {retryAfter
+                          ? `Retry-After: ${retryAfter}s`
+                          : resetReq
+                            ? `Window reset: ${resetReq}`
+                            : ''}
+                      </span>
+                    </div>
+                  );
+                })()}
                 {response.thoughtsText && (
                   <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3.5 dark:border-indigo-900/60 dark:bg-indigo-950/30">
                     <div className="flex flex-wrap items-center justify-between gap-2">
