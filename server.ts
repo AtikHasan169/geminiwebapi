@@ -8,18 +8,20 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { MongoClient } from 'mongodb';
 import multer from 'multer';
-import { GoogleGenAI } from '@google/genai';
 import {
   buildPublicModelList,
   cleanSingleCookieValue,
   discoverGeminiAccountModels,
   GeminiWebError,
   generateWithGeminiCookies,
+  normalizeThinkingMode,
   parseCookieHeaderString,
   rotateGoogleSessionCookies,
   sanitizeAuthUser,
+  THINKING_MODES_CATALOG,
   type CookieCredentialsInput,
   type PublicModelInfo,
+  type ThinkingMode,
   type UploadedImageInput,
 } from './geminiWebClient.ts';
 
@@ -625,14 +627,17 @@ async function getAvailableModelsCached(): Promise<{
   liveDiscovered: boolean;
   accountSlot: string;
   defaultModel: string;
+  thinkingModes: typeof THINKING_MODES_CATALOG;
 }> {
   const active = await getActiveCookies();
   if (!active) {
+    const fallbackModels = buildPublicModelList([]);
     return {
-      models: buildPublicModelList([]),
+      models: fallbackModels,
       liveDiscovered: false,
       accountSlot: '',
-      defaultModel: 'gemini-auto',
+      defaultModel: fallbackModels[0]?.id || 'gemini-2.5-flash',
+      thinkingModes: THINKING_MODES_CATALOG,
     };
   }
 
@@ -645,7 +650,8 @@ async function getAvailableModelsCached(): Promise<{
       models: cachedModelsEntry.models,
       liveDiscovered: true,
       accountSlot: active.authUser || '',
-      defaultModel: 'gemini-auto',
+      defaultModel: cachedModelsEntry.models[0]?.id || 'gemini-2.5-flash',
+      thinkingModes: THINKING_MODES_CATALOG,
     };
   }
 
@@ -661,14 +667,17 @@ async function getAvailableModelsCached(): Promise<{
       models: discovered.models,
       liveDiscovered: true,
       accountSlot: active.authUser || '',
-      defaultModel: 'gemini-auto',
+      defaultModel: discovered.models[0]?.id || 'gemini-2.5-flash',
+      thinkingModes: THINKING_MODES_CATALOG,
     };
   } catch {
+    const fallbackModels = buildPublicModelList([]);
     return {
-      models: buildPublicModelList([]),
+      models: fallbackModels,
       liveDiscovered: false,
       accountSlot: active.authUser || '',
-      defaultModel: 'gemini-auto',
+      defaultModel: fallbackModels[0]?.id || 'gemini-2.5-flash',
+      thinkingModes: THINKING_MODES_CATALOG,
     };
   }
 }
@@ -1221,6 +1230,11 @@ async function createServer() {
     }
   });
 
+  const rawBinaryMiddleware = express.raw({
+    type: ['image/*', 'application/octet-stream'],
+    limit: '5mb',
+  });
+
   const multipartGenerateMiddleware = (req: Request, res: Response, next: NextFunction) => {
     const ctype = String(req.headers['content-type'] || '').toLowerCase();
     if (ctype.includes('multipart/form-data')) {
@@ -1230,15 +1244,34 @@ async function createServer() {
       ])(req, res, next);
       return;
     }
+    if (ctype.startsWith('image/') || ctype.includes('application/octet-stream')) {
+      rawBinaryMiddleware(req, res, next);
+      return;
+    }
     next();
   };
 
-  app.post(
-    '/api/generate',
-    requireApiOrAdminAuth,
-    multipartGenerateMiddleware,
-    async (req, res) => {
-      const rawPrompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+  const handleGenerateEndpoint =
+    (fastMode: boolean) => async (req: Request, res: Response) => {
+      const startedAt = Date.now();
+      const ctype = String(req.headers['content-type'] || '').toLowerCase();
+      const isRawBinary =
+        Buffer.isBuffer(req.body) &&
+        (ctype.startsWith('image/') || ctype.includes('application/octet-stream'));
+
+      const defaultPrompt = fastMode
+        ? 'Extract all visible text and structured fields into clean JSON.'
+        : '';
+      const rawPrompt = (
+        typeof req.body?.prompt === 'string'
+          ? req.body.prompt
+          : typeof req.query.prompt === 'string'
+            ? req.query.prompt
+            : typeof req.headers['x-prompt'] === 'string'
+              ? req.headers['x-prompt']
+              : defaultPrompt
+      ).trim();
+
       if (!rawPrompt) {
         res.status(400).json({ detail: 'Field "prompt" is required and cannot be empty.' });
         return;
@@ -1247,24 +1280,55 @@ async function createServer() {
       const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
       const uploadedFiles = [...(filesMap.files || []), ...(filesMap.images || [])];
 
-      const requestedModel =
+      const defaultModel = 'gemini-2.5-flash';
+      const requestedModel = (
         typeof req.body?.model === 'string' && req.body.model.trim()
-          ? req.body.model.trim()
-          : 'gemini-auto';
+          ? req.body.model
+          : typeof req.query.model === 'string' && req.query.model.trim()
+            ? req.query.model
+            : typeof req.headers['x-model'] === 'string' && req.headers['x-model'].trim()
+              ? req.headers['x-model']
+              : defaultModel
+      ).trim();
+
+      const rawThinkingMode =
+        req.body?.thinking_mode ??
+        req.body?.thinkingMode ??
+        req.query.thinking_mode ??
+        req.headers['x-thinking-mode'];
+
+      const rawThinking =
+        req.body?.thinking ?? req.query.thinking ?? req.headers['x-thinking'];
       const extendedThinking =
-        req.body?.thinking === true ||
-        String(req.body?.thinking || '').toLowerCase() === 'true' ||
-        String(req.body?.thinking || '') === '1';
+        rawThinking !== undefined
+          ? rawThinking === true ||
+            String(rawThinking).toLowerCase() === 'true' ||
+            String(rawThinking) === '1'
+          : false;
+
+      const resolvedThinkingMode: ThinkingMode = normalizeThinkingMode(
+        rawThinkingMode !== undefined
+          ? String(rawThinkingMode)
+          : fastMode && !extendedThinking
+            ? 'off'
+            : undefined,
+        extendedThinking,
+      );
+
+      const rawJsonMode =
+        req.body?.json_mode ?? req.query.json_mode ?? req.headers['x-json-mode'];
       const jsonMode =
-        req.body?.json_mode === true ||
-        String(req.body?.json_mode || '').toLowerCase() === 'true' ||
-        String(req.body?.json_mode || '') === '1';
-      const jsonSchema = req.body?.json_schema;
+        rawJsonMode !== undefined
+          ? rawJsonMode === true ||
+            String(rawJsonMode).toLowerCase() === 'true' ||
+            String(rawJsonMode) === '1'
+          : fastMode;
+
+      const jsonSchema = !isRawBinary ? req.body?.json_schema : undefined;
 
       const activeCookies = await getActiveCookies();
-      const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 
-      if (!activeCookies && !apiKey) {
+      if (!activeCookies) {
         res.status(503).json({
           detail:
             'No Google session cookies configured. Open Cookie Admin, sign in with APP_PASSWORD, and paste your Gemini Cookie header or 1PSID/1PSIDTS pair.',
@@ -1278,10 +1342,34 @@ async function createServer() {
         const stagedImages: UploadedImageInput[] = [];
         let totalBytes = 0;
 
+        if (isRawBinary) {
+          const rawBuf = req.body as Buffer;
+          if (!rawBuf.byteLength) {
+            res.status(400).json({ detail: 'Raw binary image body cannot be empty.' });
+            return;
+          }
+          if (rawBuf.byteLength > MAX_SINGLE_FILE_BYTES) {
+            res.status(413).json({ detail: 'Image payload exceeds 4 MB limit.' });
+            return;
+          }
+          const mime = detectMimeFromBuffer(rawBuf, ctype);
+          if (!ALLOWED_MIME_TYPES.has(mime)) {
+            res.status(400).json({
+              detail: `Unsupported image type (${mime || 'unknown'}). Allowed: JPEG, PNG, WEBP.`,
+            });
+            return;
+          }
+          totalBytes += rawBuf.byteLength;
+          stagedImages.push({
+            filename: `raw_img_1${MIME_TO_EXT[mime]}`,
+            mimeType: mime,
+            buffer: rawBuf,
+          });
+        }
+
         for (let i = 0; i < uploadedFiles.length; i += 1) {
           const file = uploadedFiles[i];
-          const rawMime = (file.mimetype || '').toLowerCase();
-          const mime = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+          const mime = detectMimeFromBuffer(file.buffer, (file.mimetype || '').toLowerCase());
           if (!ALLOWED_MIME_TYPES.has(mime)) {
             res.status(400).json({
               detail: `Unsupported image type (${mime || 'unknown'}). Allowed: JPEG, PNG, WEBP.`,
@@ -1295,102 +1383,69 @@ async function createServer() {
           }
           const ext = MIME_TO_EXT[mime];
           const filename = `img_${i + 1}${ext}`;
-          const tempPath = path.join(tempDir, filename);
-          await fs.writeFile(tempPath, file.buffer);
-          const diskBytes = await fs.readFile(tempPath);
           stagedImages.push({
             filename,
             mimeType: mime,
-            buffer: diskBytes,
+            buffer: file.buffer,
           });
         }
 
-        // Also stage Base64 images passed via JSON body or form fields (images, files, images_base64, files_base64)
-        const rawInlineCandidates = [
-          req.body?.images,
-          req.body?.files,
-          req.body?.images_base64,
-          req.body?.files_base64,
-        ];
-        const inlineItems: unknown[] = [];
-        for (const candidate of rawInlineCandidates) {
-          if (Array.isArray(candidate)) {
-            inlineItems.push(...candidate);
-          } else if (
-            (typeof candidate === 'string' && candidate.trim()) ||
-            (candidate && typeof candidate === 'object')
-          ) {
-            inlineItems.push(candidate);
+        if (!isRawBinary) {
+          // Stage Base64 images passed via JSON body or form fields (images, files, images_base64, files_base64)
+          const rawInlineCandidates = [
+            req.body?.images,
+            req.body?.files,
+            req.body?.images_base64,
+            req.body?.files_base64,
+          ];
+          const inlineItems: unknown[] = [];
+          for (const candidate of rawInlineCandidates) {
+            if (Array.isArray(candidate)) {
+              inlineItems.push(...candidate);
+            } else if (
+              (typeof candidate === 'string' && candidate.trim()) ||
+              (candidate && typeof candidate === 'object')
+            ) {
+              inlineItems.push(candidate);
+            }
+          }
+
+          for (let i = 0; i < inlineItems.length; i += 1) {
+            const item = inlineItems[i];
+            if (typeof item === 'string' && !item.trim()) continue;
+            const staged = await stageFlexibleImageItem(item, stagedImages.length + 1, tempDir);
+            totalBytes += staged.buffer.byteLength;
+            if (totalBytes > MAX_TOTAL_BYTES) {
+              res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
+              return;
+            }
+            stagedImages.push(staged);
           }
         }
 
-        for (let i = 0; i < inlineItems.length; i += 1) {
-          const item = inlineItems[i];
-          if (typeof item === 'string' && !item.trim()) continue;
-          const staged = await stageFlexibleImageItem(item, stagedImages.length + 1, tempDir);
-          totalBytes += staged.buffer.byteLength;
-          if (totalBytes > MAX_TOTAL_BYTES) {
-            res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
-            return;
-          }
-          stagedImages.push(staged);
-        }
-
-        if (activeCookies) {
-          const webResult = await generateWithGeminiCookies({
-            credentials: toCookieInput(activeCookies),
-            prompt: rawPrompt,
-            files: stagedImages,
-            requestedModel,
-            extendedThinking,
-            jsonMode,
-            jsonSchema,
-            maxRetries: 3,
-          });
-          await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);
-          res.json({
-            success: true,
-            model: webResult.model,
-            text: webResult.text,
-          });
-          return;
-        }
-
-        // Fallback execution path: @google/genai when no session cookies are saved
-        const activeModel = 'gemini-4-hydrogen';
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            headers: {
-              'User-Agent': 'aistudio-build',
-            },
-          },
+        const webResult = await generateWithGeminiCookies({
+          credentials: toCookieInput(activeCookies),
+          prompt: rawPrompt,
+          files: stagedImages,
+          requestedModel,
+          extendedThinking,
+          thinkingMode: resolvedThinkingMode,
+          jsonMode,
+          jsonSchema,
+          maxRetries: 3,
         });
-
-        const imageParts = stagedImages.map((img) => ({
-          inlineData: {
-            mimeType: img.mimeType,
-            data: img.buffer.toString('base64'),
-          },
-        }));
-
-        const response = await ai.models.generateContent({
-          model: activeModel,
-          contents: {
-            parts: [...imageParts, { text: rawPrompt }],
-          },
-        });
-
-        const text = response.text || '';
-        if (!text.trim()) {
-          res.status(502).json({ detail: 'Model returned an empty response.' });
-          return;
-        }
-
+        await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);
         res.json({
           success: true,
-          model: activeModel,
-          text,
+          mode: fastMode ? 'fast_binary' : 'standard',
+          model: webResult.model,
+          thinking_mode: webResult.thinkingMode,
+          thinking_enabled: webResult.thinkingEnabled,
+          thoughts: webResult.thoughts,
+          images_processed: stagedImages.length,
+          payload_bytes: totalBytes,
+          duration_ms: Math.max(1, Date.now() - startedAt),
+          text: webResult.text,
         });
       } catch (err) {
         if (err instanceof GeminiWebError) {
@@ -1408,17 +1463,6 @@ async function createServer() {
             // Keep rawMsg
           }
         }
-        if (
-          errorObj.status === 403 ||
-          readableMsg.includes('PERMISSION_DENIED') ||
-          readableMsg.includes('free tier is not available')
-        ) {
-          res.status(403).json({
-            detail:
-              'API key free tier is unavailable on this project (403). Save your Gemini cookies in Cookie Admin instead—no paid API key is required.',
-          });
-          return;
-        }
         if (errorObj.status === 429 || readableMsg.includes('429') || readableMsg.includes('RESOURCE_EXHAUSTED')) {
           res.status(429).json({ detail: 'Rate limit reached (429). Please retry shortly.' });
           return;
@@ -1427,7 +1471,20 @@ async function createServer() {
       } finally {
         await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }
-    },
+    };
+
+  app.post(
+    '/api/generate',
+    requireApiOrAdminAuth,
+    multipartGenerateMiddleware,
+    handleGenerateEndpoint(false),
+  );
+
+  app.post(
+    '/api/generate/fast',
+    requireApiOrAdminAuth,
+    multipartGenerateMiddleware,
+    handleGenerateEndpoint(true),
   );
 
   // OpenAI-compatible chat completions endpoint (stateless single turn + delete)
@@ -1450,6 +1507,7 @@ async function createServer() {
         json_schema?: { schema?: unknown };
       };
       reasoning_effort?: string;
+      thinking_mode?: string;
     };
 
     const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -1524,13 +1582,19 @@ async function createServer() {
         return;
       }
 
-      const requestedModel = (body.model || 'gemini-auto').trim();
+      const requestedModel = (body.model || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
       const jsonMode =
         body.response_format?.type === 'json_object' ||
         body.response_format?.type === 'json_schema';
       const jsonSchema = body.response_format?.json_schema?.schema;
+      const resolvedThinkingMode = normalizeThinkingMode(
+        body.thinking_mode || body.reasoning_effort,
+        requestedModel.toLowerCase().includes('thinking'),
+      );
       const extendedThinking =
-        body.reasoning_effort === 'high' || requestedModel.toLowerCase().includes('thinking');
+        resolvedThinkingMode !== 'off' && resolvedThinkingMode !== 'auto'
+          ? true
+          : requestedModel.toLowerCase().includes('thinking');
 
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
@@ -1538,6 +1602,7 @@ async function createServer() {
         files: stagedImages,
         requestedModel,
         extendedThinking,
+        thinkingMode: resolvedThinkingMode,
         jsonMode,
         jsonSchema,
         maxRetries: 3,
@@ -1548,19 +1613,27 @@ async function createServer() {
       const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
       const created = Math.floor(Date.now() / 1000);
       const promptTokens = estimateTokens(fullPrompt);
-      const completionTokens = estimateTokens(result.text);
+      const reasoningTokens = result.thoughts ? estimateTokens(result.thoughts) : 0;
+      const completionTokens = estimateTokens(result.text) + reasoningTokens;
 
       if (body.stream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('Connection', 'keep-alive');
 
+        const deltaObj: Record<string, unknown> = {
+          role: 'assistant',
+          content: result.text,
+        };
+        if (result.thoughts) {
+          deltaObj.reasoning_content = result.thoughts;
+        }
         const firstChunk = {
           id: completionId,
           object: 'chat.completion.chunk',
           created,
           model: result.model,
-          choices: [{ index: 0, delta: { role: 'assistant', content: result.text }, finish_reason: null }],
+          choices: [{ index: 0, delta: deltaObj, finish_reason: null }],
         };
         const endChunk = {
           id: completionId,
@@ -1581,6 +1654,14 @@ async function createServer() {
         return;
       }
 
+      const messageObj: Record<string, unknown> = {
+        role: 'assistant',
+        content: result.text,
+      };
+      if (result.thoughts) {
+        messageObj.reasoning_content = result.thoughts;
+      }
+
       res.json({
         id: completionId,
         object: 'chat.completion',
@@ -1589,10 +1670,7 @@ async function createServer() {
         choices: [
           {
             index: 0,
-            message: {
-              role: 'assistant',
-              content: result.text,
-            },
+            message: messageObj,
             finish_reason: 'stop',
           },
         ],
@@ -1713,8 +1791,8 @@ async function createServer() {
         type: 'model',
       })),
       has_more: false,
-      first_id: models[0]?.id || 'gemini-auto',
-      last_id: models[models.length - 1]?.id || 'gemini-auto',
+      first_id: models[0]?.id || 'gemini-2.5-flash',
+      last_id: models[models.length - 1]?.id || 'gemini-2.5-flash',
     });
   });
 
@@ -1724,12 +1802,44 @@ async function createServer() {
     res.json({ input_tokens: estimateTokens(fullPrompt) });
   });
 
+  const resolveClaudeThinkingMode = (
+    body: {
+      thinking?: { type?: string; budget_tokens?: number };
+      thinking_mode?: string;
+      thinkingMode?: string;
+    },
+    requestedModel: string,
+  ): ThinkingMode => {
+    const explicit = body.thinking_mode || body.thinkingMode;
+    if (explicit) {
+      return normalizeThinkingMode(explicit, requestedModel.toLowerCase().includes('thinking'));
+    }
+    const tType = (body.thinking?.type || '').trim().toLowerCase();
+    if (tType === 'disabled' || tType === 'off' || tType === 'none') {
+      return 'off';
+    }
+    if (tType === 'enabled' || tType === 'adaptive') {
+      const budget = body.thinking?.budget_tokens;
+      if (typeof budget === 'number') {
+        if (budget <= 0) return 'off';
+        if (budget <= 1024) return 'minimal';
+        if (budget <= 4096) return 'low';
+        if (budget <= 16384) return 'medium';
+        return 'high';
+      }
+      return 'high';
+    }
+    return requestedModel.toLowerCase().includes('thinking') ? 'high' : 'auto';
+  };
+
   app.post('/v1/messages', requireApiOrAdminAuth, async (req, res) => {
     const body = (req.body || {}) as Parameters<typeof extractClaudePromptAndImages>[0] & {
       model?: string;
       max_tokens?: number;
       stream?: boolean;
       thinking?: { type?: string; budget_tokens?: number };
+      thinking_mode?: string;
+      thinkingMode?: string;
     };
 
     const messages = Array.isArray(body.messages) ? body.messages : [];
@@ -1775,12 +1885,12 @@ async function createServer() {
         return;
       }
 
-      const requestedModel = (body.model || 'gemini-auto').trim();
-      const thinkingType = (body.thinking?.type || '').toLowerCase();
+      const requestedModel = (body.model || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+      const resolvedThinkingMode = resolveClaudeThinkingMode(body, requestedModel);
       const extendedThinking =
-        thinkingType === 'enabled' ||
-        thinkingType === 'adaptive' ||
-        requestedModel.toLowerCase().includes('thinking');
+        resolvedThinkingMode !== 'off' && resolvedThinkingMode !== 'auto'
+          ? true
+          : requestedModel.toLowerCase().includes('thinking');
 
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
@@ -1788,6 +1898,7 @@ async function createServer() {
         files: stagedImages,
         requestedModel,
         extendedThinking,
+        thinkingMode: resolvedThinkingMode,
         maxRetries: 3,
       });
 
@@ -1795,7 +1906,8 @@ async function createServer() {
 
       const messageId = `msg_${crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
       const inputTokens = estimateTokens(fullPrompt);
-      const outputTokens = estimateTokens(result.text);
+      const outputTokens =
+        estimateTokens(result.text) + (result.thoughts ? estimateTokens(result.thoughts) : 0);
 
       if (body.stream) {
         res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1819,19 +1931,37 @@ async function createServer() {
             usage: { input_tokens: inputTokens, output_tokens: 0 },
           },
         });
+        let blockIdx = 0;
+        if (result.thoughts) {
+          writeEvent('content_block_start', {
+            type: 'content_block_start',
+            index: blockIdx,
+            content_block: { type: 'thinking', thinking: '' },
+          });
+          writeEvent('content_block_delta', {
+            type: 'content_block_delta',
+            index: blockIdx,
+            delta: { type: 'thinking_delta', thinking: result.thoughts },
+          });
+          writeEvent('content_block_stop', {
+            type: 'content_block_stop',
+            index: blockIdx,
+          });
+          blockIdx += 1;
+        }
         writeEvent('content_block_start', {
           type: 'content_block_start',
-          index: 0,
+          index: blockIdx,
           content_block: { type: 'text', text: '' },
         });
         writeEvent('content_block_delta', {
           type: 'content_block_delta',
-          index: 0,
+          index: blockIdx,
           delta: { type: 'text_delta', text: result.text },
         });
         writeEvent('content_block_stop', {
           type: 'content_block_stop',
-          index: 0,
+          index: blockIdx,
         });
         writeEvent('message_delta', {
           type: 'message_delta',
@@ -1843,12 +1973,18 @@ async function createServer() {
         return;
       }
 
+      const contentBlocks: Array<Record<string, unknown>> = [];
+      if (result.thoughts) {
+        contentBlocks.push({ type: 'thinking', thinking: result.thoughts });
+      }
+      contentBlocks.push({ type: 'text', text: result.text });
+
       res.json({
         id: messageId,
         type: 'message',
         role: 'assistant',
         model: result.model,
-        content: [{ type: 'text', text: result.text }],
+        content: contentBlocks,
         stop_reason: 'end_turn',
         stop_sequence: null,
         usage: {
@@ -1908,6 +2044,44 @@ async function createServer() {
     });
   };
 
+  const resolveGeminiThinkingMode = (
+    genConfig: {
+      thinkingConfig?: {
+        thinkingBudget?: number;
+        thinking_budget?: number;
+        thinkingLevel?: string;
+        thinking_level?: string;
+        thinkingMode?: string;
+      };
+      thinking_config?: {
+        thinkingBudget?: number;
+        thinking_budget?: number;
+        thinkingLevel?: string;
+        thinking_level?: string;
+        thinkingMode?: string;
+      };
+    },
+    requestedModel: string,
+  ): ThinkingMode => {
+    const tCfg = genConfig.thinkingConfig || genConfig.thinking_config;
+    if (tCfg && typeof tCfg === 'object') {
+      const level = (tCfg.thinkingLevel || tCfg.thinking_level || tCfg.thinkingMode || '').trim();
+      if (level) {
+        return normalizeThinkingMode(level, requestedModel.toLowerCase().includes('thinking'));
+      }
+      const budget = tCfg.thinkingBudget ?? tCfg.thinking_budget;
+      if (typeof budget === 'number') {
+        if (budget <= 0) return 'off';
+        if (budget <= 1024) return 'minimal';
+        if (budget <= 4096) return 'low';
+        if (budget <= 16384) return 'medium';
+        return 'high';
+      }
+      return 'high';
+    }
+    return requestedModel.toLowerCase().includes('thinking') ? 'high' : 'auto';
+  };
+
   const handleGeminiGenerateAction = async (req: Request, res: Response) => {
     const modelAction = String(req.params.modelAction || '');
     const colonIdx = modelAction.lastIndexOf(':');
@@ -1922,7 +2096,7 @@ async function createServer() {
       return;
     }
 
-    const requestedModel = modelAction.slice(0, colonIdx).trim() || 'gemini-auto';
+    const requestedModel = modelAction.slice(0, colonIdx).trim() || 'gemini-2.5-flash';
     const action = modelAction.slice(colonIdx + 1).trim();
     if (action !== 'generateContent' && action !== 'streamGenerateContent') {
       res.status(404).json({
@@ -1961,7 +2135,20 @@ async function createServer() {
         response_mime_type?: string;
         responseSchema?: unknown;
         response_schema?: unknown;
-        thinkingConfig?: { thinkingBudget?: number; thinkingLevel?: string };
+        thinkingConfig?: {
+          thinkingBudget?: number;
+          thinking_budget?: number;
+          thinkingLevel?: string;
+          thinking_level?: string;
+          thinkingMode?: string;
+        };
+        thinking_config?: {
+          thinkingBudget?: number;
+          thinking_budget?: number;
+          thinkingLevel?: string;
+          thinking_level?: string;
+          thinkingMode?: string;
+        };
       };
     };
 
@@ -2054,8 +2241,11 @@ async function createServer() {
       const responseMime = (genConfig.responseMimeType || genConfig.response_mime_type || '').toLowerCase();
       const jsonMode = responseMime === 'application/json';
       const jsonSchema = genConfig.responseSchema ?? genConfig.response_schema;
+      const resolvedThinkingMode = resolveGeminiThinkingMode(genConfig, requestedModel);
       const extendedThinking =
-        Boolean(genConfig.thinkingConfig) || requestedModel.toLowerCase().includes('thinking');
+        resolvedThinkingMode !== 'off' && resolvedThinkingMode !== 'auto'
+          ? true
+          : requestedModel.toLowerCase().includes('thinking');
 
       const result = await generateWithGeminiCookies({
         credentials: toCookieInput(activeCookies),
@@ -2063,6 +2253,7 @@ async function createServer() {
         files: stagedImages,
         requestedModel,
         extendedThinking,
+        thinkingMode: resolvedThinkingMode,
         jsonMode,
         jsonSchema,
         maxRetries: 3,
@@ -2071,23 +2262,36 @@ async function createServer() {
       await persistRotatedIfNeeded(activeCookies, result.rotatedCookies);
 
       const promptTokens = estimateTokens(fullPrompt);
+      const thoughtTokens = result.thoughts ? estimateTokens(result.thoughts) : 0;
       const outputTokens = estimateTokens(result.text);
+
+      const partsList: Array<Record<string, unknown>> = [];
+      if (result.thoughts) {
+        partsList.push({ text: result.thoughts, thought: true });
+      }
+      partsList.push({ text: result.text });
+
+      const usageMetadata: Record<string, number> = {
+        promptTokenCount: promptTokens,
+        candidatesTokenCount: outputTokens,
+        totalTokenCount: promptTokens + outputTokens + thoughtTokens,
+      };
+      if (thoughtTokens) {
+        usageMetadata.thoughtsTokenCount = thoughtTokens;
+      }
+
       const responsePayload = {
         candidates: [
           {
             content: {
               role: 'model',
-              parts: [{ text: result.text }],
+              parts: partsList,
             },
             finishReason: 'STOP',
             index: 0,
           },
         ],
-        usageMetadata: {
-          promptTokenCount: promptTokens,
-          candidatesTokenCount: outputTokens,
-          totalTokenCount: promptTokens + outputTokens,
-        },
+        usageMetadata,
         modelVersion: result.model,
       };
 

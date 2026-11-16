@@ -55,63 +55,131 @@ type CookieInputMode = 'header' | 'pair';
 
 const FALLBACK_MODELS: PublicModelInfo[] = [
   {
-    id: 'gemini-auto',
-    displayName: 'Gemini Auto (Account Default)',
-    category: 'auto',
-    supportsThinking: true,
-    supportsVision: true,
-    protocols: ['multipart', 'openai', 'claude', 'gemini'],
-    isAvailable: true,
-    isAlias: true,
-    description: 'Routes to your Google account default model tier automatically.',
-  },
-  {
-    id: 'gemini-pro',
-    displayName: 'Gemini Pro (Best Available Pro)',
-    category: 'pro',
-    supportsThinking: true,
-    supportsVision: true,
-    protocols: ['multipart', 'openai', 'claude', 'gemini'],
-    isAvailable: true,
-    isAlias: true,
-    description: 'Selects the highest available Pro/Advanced tier on your account.',
-  },
-  {
-    id: 'gemini-flash',
-    displayName: 'Gemini Flash (Fast)',
+    id: 'gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash',
     category: 'flash',
     supportsThinking: true,
+    thinkingModes: ['off', 'auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'auto',
     supportsVision: true,
     protocols: ['multipart', 'openai', 'claude', 'gemini'],
     isAvailable: true,
-    isAlias: true,
-    description: 'Selects the fastest available Flash tier on your account.',
+    isAlias: false,
+    upstreamModelId: '56fdd199312815e2',
+    modelNumber: 1,
+    description:
+      'Gemini 2.5 Flash (upstream ID 56fdd199312815e2) with configurable direct or multi-mode thinking.',
   },
   {
-    id: 'gemini-thinking',
-    displayName: 'Gemini Thinking (Extended Reasoning)',
-    category: 'thinking',
+    id: 'gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro',
+    category: 'pro',
     supportsThinking: true,
+    thinkingModes: ['off', 'auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'high',
     supportsVision: true,
     protocols: ['multipart', 'openai', 'claude', 'gemini'],
     isAvailable: true,
-    isAlias: true,
-    description: 'Enables extended reasoning mode on the best compatible model.',
+    isAlias: false,
+    upstreamModelId: 'e051ce1aa80aa576',
+    modelNumber: 2,
+    description:
+      'Gemini 2.5 Pro (upstream ID e051ce1aa80aa576) with deep multi-step reasoning and 1M context.',
+  },
+  {
+    id: 'gemini-2.5-flash-thinking',
+    displayName: 'Gemini 2.5 Flash Thinking',
+    category: 'thinking',
+    supportsThinking: true,
+    thinkingModes: ['auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'high',
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: false,
+    upstreamModelId: '9d8ca3786ebdfbea',
+    modelNumber: 3,
+    description:
+      'Dedicated Gemini 2.5 Flash Thinking tier (upstream ID 9d8ca3786ebdfbea) returning live upstream reasoning traces.',
+  },
+  {
+    id: 'gemini-3.0-flash',
+    displayName: 'Gemini 3.0 Flash',
+    category: 'flash',
+    supportsThinking: true,
+    thinkingModes: ['off', 'auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'auto',
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: false,
+    upstreamModelId: '307bc569b3d25a93',
+    modelNumber: 4,
+    description:
+      'Gemini 3.0 Flash (upstream ID 307bc569b3d25a93) with low-latency multimodal reasoning.',
+  },
+  {
+    id: 'gemini-3.0-pro',
+    displayName: 'Gemini 3.0 Pro',
+    category: 'pro',
+    supportsThinking: true,
+    thinkingModes: ['off', 'auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'high',
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: false,
+    upstreamModelId: '203e6bb81620bcfe',
+    modelNumber: 5,
+    description:
+      'Gemini 3.0 Pro (upstream ID 203e6bb81620bcfe) with full multi-mode thinking and live thought traces.',
+  },
+  {
+    id: 'gemini-3.0-flash-thinking',
+    displayName: 'Gemini 3.0 Flash Thinking',
+    category: 'thinking',
+    supportsThinking: true,
+    thinkingModes: ['auto', 'minimal', 'low', 'medium', 'high'],
+    defaultThinkingMode: 'high',
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: false,
+    upstreamModelId: 'b1e46a6037e6aa9f',
+    modelNumber: 6,
+    description:
+      'Dedicated Gemini 3.0 Flash Thinking tier (upstream ID b1e46a6037e6aa9f) with internal chain-of-thought extraction.',
+  },
+  {
+    id: 'gemini-deep-research',
+    displayName: 'Gemini Deep Research',
+    category: 'research',
+    supportsThinking: true,
+    thinkingModes: ['medium', 'high'],
+    defaultThinkingMode: 'high',
+    supportsVision: true,
+    protocols: ['multipart', 'openai', 'claude', 'gemini'],
+    isAvailable: true,
+    isAlias: false,
+    upstreamModelId: 'cd472a54d2ab8b9b',
+    modelNumber: 7,
+    description:
+      'Gemini Deep Research tier (upstream ID cd472a54d2ab8b9b) for multi-hop synthesis and deep analysis.',
   },
 ];
 
 const VIEW_META: Record<StudioView, { title: string; subtitle: string }> = {
   playground: {
     title: 'API Request Playground',
-    subtitle: 'Test Multipart, OpenAI, Anthropic Claude, and Google Gemini Native requests with live timing and headers',
+    subtitle: 'Test Multipart, OpenAI, Anthropic Claude, and Google Gemini Native requests with multi-mode Thinking & live upstream traces',
   },
   models: {
     title: 'Live Model Registry',
-    subtitle: 'Models discovered dynamically from your Google account plus smart tier aliases across all 4 protocols',
+    subtitle: 'Real Gemini Web models discovered dynamically via otAQ7b RPC plus real upstream hex model IDs',
   },
   docs: {
     title: 'Multi-Protocol API Reference',
-    subtitle: 'Drop-in base URLs, authentication headers, and SDK examples for external automation scripts',
+    subtitle: 'Drop-in base URLs, authentication headers, and multi-mode Thinking examples for external automation scripts',
   },
   admin: {
     title: 'Cookie Admin & Session Store',
@@ -419,11 +487,13 @@ export default function App() {
 
   function getAdminSnippet(tab: SnippetTab): string {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
+    const sampleModel = models[0]?.id || 'gemini-2.5-flash';
     if (tab === 'multipart') {
       return `curl -X POST "${origin}/api/generate" \\
   -H "Authorization: Bearer YOUR_APP_PASSWORD" \\
   -F "prompt=Extract structured JSON from this image" \\
-  -F "model=gemini-auto" \\
+  -F "model=${sampleModel}" \\
+  -F "thinking_mode=auto" \\
   -F "json_mode=true" \\
   -F "files=@document.jpg"`;
     }
@@ -432,26 +502,30 @@ export default function App() {
 
 client = OpenAI(base_url="${origin}/v1", api_key="YOUR_APP_PASSWORD")
 resp = client.chat.completions.create(
-    model="gemini-auto",
-    messages=[{"role": "user", "content": "Hello!"}],
+    model="${sampleModel}",
+    reasoning_effort="high",
+    messages=[{"role": "user", "content": "Solve this step by step!"}],
 )
-print(resp.choices[0].message.content)`;
+print("Reasoning:", getattr(resp.choices[0].message, "reasoning_content", None))
+print("Answer:", resp.choices[0].message.content)`;
     }
     if (tab === 'claude') {
       return `import anthropic
 
 client = anthropic.Anthropic(base_url="${origin}", api_key="YOUR_APP_PASSWORD")
 msg = client.messages.create(
-    model="gemini-auto",
-    max_tokens=1024,
+    model="${sampleModel}",
+    max_tokens=4096,
+    thinking={"type": "enabled", "budget_tokens": 8192},
     messages=[{"role": "user", "content": "Hello from Anthropic SDK!"}],
 )
-print(msg.content[0].text)`;
+for block in msg.content:
+    print(block.type, getattr(block, "thinking", None) or getattr(block, "text", None))`;
     }
-    return `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\
+    return `curl -X POST "${origin}/v1beta/models/${sampleModel}:generateContent" \\
   -H "x-goog-api-key: YOUR_APP_PASSWORD" \\
   -H "Content-Type: application/json" \\
-  -d '{"contents":[{"role":"user","parts":[{"text":"Hello Gemini Native!"}]}]}'`;
+  -d '{"contents":[{"role":"user","parts":[{"text":"Hello Gemini Native!"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}}}'`;
   }
 
   async function handleCopySnippet() {

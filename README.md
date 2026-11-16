@@ -56,18 +56,39 @@ resp.raise_for_status()
 print(resp.json()["text"])
 ```
 
-#### Multipart Binary Alternative (`multipart/form-data`)
+#### Fast Binary Extraction (`POST /api/generate/fast` — Fastest & Lowest Overhead)
 
-`POST /api/generate` also accepts binary file streams via `multipart/form-data`:
+For the fastest response time and ~35–50% smaller wire payload than Base64 JSON, send binary images directly (`WebP` or `JPEG`) to `POST /api/generate/fast`. It defaults to `gemini-flash` with `thinking=false` and `json_mode=true`, and accepts either `multipart/form-data` or a raw `Content-Type: image/webp` binary stream:
+
+```python
+import requests
+
+with open("document.webp", "rb") as f:
+    resp = requests.post(
+        "http://localhost:3000/api/generate/fast",
+        headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
+        data={
+            "prompt": "Extract all fields into JSON",
+            "model": "gemini-flash",
+            "json_mode": "true",
+        },
+        files=[("files", ("document.webp", f, "image/webp"))],
+        timeout=60,
+    )
+resp.raise_for_status()
+print(resp.json()["text"])
+```
+
+Or stream a single binary image directly with zero multipart framing:
 
 ```bash
-curl -X POST "http://localhost:3000/api/generate" \
+curl -X POST "http://localhost:3000/api/generate/fast?model=gemini-flash&json_mode=true" \
   -H "Authorization: Bearer YOUR_APP_PASSWORD" \
-  -F "model=gemini-auto" \
-  -F "json_mode=true" \
-  -F "prompt=Extract all fields into JSON" \
-  -F "files=@document.jpg"
+  -H "X-Prompt: Extract all fields into JSON" \
+  -H "Content-Type: image/webp" \
+  --data-binary "@document.webp"
 ```
+
 
 ---
 

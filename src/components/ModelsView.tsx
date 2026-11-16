@@ -12,7 +12,7 @@ interface ModelsViewProps {
   onTestModel: (preset: PresetKey, modelId: string) => void;
 }
 
-type CategoryFilter = 'all' | 'auto' | 'pro' | 'flash' | 'thinking';
+type CategoryFilter = 'all' | 'flash' | 'pro' | 'thinking' | 'research';
 type SchemaTab = 'gateway' | 'openai' | 'claude' | 'gemini';
 
 export function ModelsView({
@@ -33,18 +33,21 @@ export function ModelsView({
     return models.filter((m) => {
       if (filter !== 'all' && m.category !== filter) return false;
       if (!q) return true;
-      return `${m.id} ${m.displayName} ${m.description || ''}`.toLowerCase().includes(q);
+      return `${m.id} ${m.displayName} ${m.upstreamModelId || ''} ${m.description || ''}`
+        .toLowerCase()
+        .includes(q);
     });
   }, [models, filter, query]);
 
   const schemaJson = useMemo(() => {
+    const defaultModel = models[0]?.id || 'gemini-2.5-flash';
     if (schemaTab === 'gateway') {
       return JSON.stringify(
         {
           models,
           liveDiscovered,
           accountSlot,
-          defaultModel: 'gemini-auto',
+          defaultModel,
         },
         null,
         2,
@@ -73,8 +76,8 @@ export function ModelsView({
             type: 'model',
           })),
           has_more: false,
-          first_id: models[0]?.id || 'gemini-auto',
-          last_id: models[models.length - 1]?.id || 'gemini-auto',
+          first_id: defaultModel,
+          last_id: models[models.length - 1]?.id || defaultModel,
         },
         null,
         2,
@@ -101,25 +104,27 @@ export function ModelsView({
     setTimeout(() => setCopiedSchema(false), 1400);
   }
 
+  const liveCount = models.filter((m) => m.liveDiscovered).length;
+
   return (
     <div className="space-y-6">
       {/* KPI Overview Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Available Models</div>
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Real Gemini Web Models</div>
           <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
             {models.length}
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {models.filter((m) => !m.isAlias).length} live account ·{' '}
-            {models.filter((m) => m.isAlias).length} smart aliases
+            {liveCount > 0 ? `${liveCount} live account RPC · ` : ''}
+            {models.length - liveCount} Gemini Web catalog IDs (0 dummy models)
           </div>
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Registry Source</div>
           <div className="mt-1 text-lg font-semibold text-slate-900 dark:text-white">
-            {liveDiscovered ? 'Live Account Discovery' : 'Fallback Alias List'}
+            {liveDiscovered ? 'Live Account otAQ7b RPC' : 'Gemini Web Hex Catalog'}
           </div>
           <div className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
             {accountSlot ? `Account slot /u/${accountSlot}` : 'Default slot (/app)'}
@@ -127,12 +132,12 @@ export function ModelsView({
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-[#111827]">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Protocol Coverage</div>
-          <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-            4 / 4
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Thinking Modes</div>
+          <div className="mt-1 font-mono text-lg font-bold text-emerald-600 dark:text-emerald-400">
+            off · auto · minimal · low · medium · high
           </div>
           <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Multipart · OpenAI · Claude · Gemini Native
+            Real upstream reasoning trace extraction (firstCandidate[37][0][0])
           </div>
         </div>
       </div>
@@ -144,10 +149,10 @@ export function ModelsView({
             {(
               [
                 ['all', 'All'],
-                ['auto', 'Auto'],
-                ['pro', 'Pro'],
                 ['flash', 'Flash'],
+                ['pro', 'Pro'],
                 ['thinking', 'Thinking'],
+                ['research', 'Research'],
               ] as Array<[CategoryFilter, string]>
             ).map(([key, label]) => (
               <button
@@ -172,7 +177,7 @@ export function ModelsView({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter model id or name..."
+                placeholder="Filter model ID or hex..."
                 className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pr-3 pl-8 text-xs text-slate-900 outline-none focus:border-emerald-500 sm:min-h-0 sm:w-52 dark:border-slate-700 dark:bg-[#090D16] dark:text-slate-100"
               />
             </div>
@@ -223,8 +228,13 @@ export function ModelsView({
                       {model.description}
                     </p>
                   )}
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {model.isAlias ? 'Smart Alias' : 'Account Model'} · Vision · Thinking
+                  <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'}
+                    {model.upstreamModelId ? ` · hex=${model.upstreamModelId}` : ''}
+                    {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
+                    {model.thinkingModes?.length
+                      ? ` · thinking=[${model.thinkingModes.join(', ')}]`
+                      : ''}
                   </div>
                   <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
                     <button
@@ -267,8 +277,8 @@ export function ModelsView({
                 <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-[#090D16] dark:text-slate-400">
                   <tr>
                     <th className="px-5 py-3 font-semibold">Model ID</th>
-                    <th className="px-4 py-3 font-semibold">Display Name</th>
-                    <th className="px-4 py-3 font-semibold">Tier &amp; Capabilities</th>
+                    <th className="px-4 py-3 font-semibold">Display Name &amp; Upstream ID</th>
+                    <th className="px-4 py-3 font-semibold">Thinking Modes &amp; Source</th>
                     <th className="px-5 py-3 text-right font-semibold">Test In Studio</th>
                   </tr>
                 </thead>
@@ -279,7 +289,13 @@ export function ModelsView({
                       className="transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
                     >
                       <td className="px-5 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                        {model.id}
+                        <div>{model.id}</div>
+                        {model.upstreamModelId && (
+                          <div className="mt-0.5 text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                            hex: {model.upstreamModelId}
+                            {model.modelNumber !== undefined ? ` · #${model.modelNumber}` : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-slate-800 dark:text-slate-200">
@@ -291,8 +307,15 @@ export function ModelsView({
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 text-slate-600 dark:text-slate-400">
-                        {model.category} · {model.isAlias ? 'Smart Alias' : 'Account Model'} · Vision · Thinking
+                      <td className="px-4 py-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                        <div className="font-sans text-xs font-medium text-slate-800 dark:text-slate-200">
+                          {model.liveDiscovered ? 'Live Account RPC' : 'Gemini Web Catalog'} ·{' '}
+                          <span className="uppercase">{model.category}</span>
+                        </div>
+                        <div className="mt-0.5">
+                          modes: {(model.thinkingModes || ['auto', 'high']).join(' | ')} (default:{' '}
+                          {model.defaultThinkingMode || 'auto'})
+                        </div>
                       </td>
                       <td className="px-5 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">

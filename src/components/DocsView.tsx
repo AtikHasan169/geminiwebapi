@@ -22,12 +22,40 @@ export function DocsView({ onOpenInPlayground }: DocsViewProps) {
 
   const protocols: ProtocolCardSpec[] = [
     {
+      id: 'fast-binary',
+      title: '01. Fast Binary Extraction API — Direct WebP / Multipart Stream (Fastest)',
+      endpoints: 'POST /api/generate/fast',
+      authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key · Session',
+      description:
+        'Lowest-latency extraction method (~35–50% smaller wire payload than Base64 JSON). Streams raw binary images via multipart/form-data (files) or direct Content-Type: image/webp body, defaulting to gemini-2.5-flash with thinking_mode="off" and strict JSON auto-repair.',
+      snippet: `import requests
+
+# Fastest method: stream binary image directly (zero Base64 overhead)
+with open("document.webp", "rb") as f:
+    resp = requests.post(
+        "${origin}/api/generate/fast",
+        headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
+        data={
+            "prompt": "Extract all visible fields into JSON",
+            "model": "gemini-2.5-flash",
+            "thinking_mode": "off",
+            "json_mode": "true",
+        },
+        files=[("files", ("document.webp", f, "image/webp"))],
+        timeout=60,
+    )
+resp.raise_for_status()
+data = resp.json()
+print(f"Completed in {data['duration_ms']}ms ({data['payload_bytes']} bytes):")
+print(data["text"])`,
+    },
+    {
       id: 'multipart',
-      title: '01. Gateway Extraction API — Base64 JSON & Multipart (Default)',
+      title: '02. Gateway Extraction API — Base64 JSON & Multi-Mode Thinking',
       endpoints: 'POST /api/generate',
       authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key · Session',
       description:
-        'Accepts both application/json (with Base64 strings or data:image/... URIs in images[]) and multipart/form-data binary uploads on the same endpoint. Returns clean text or auto-repaired JSON.',
+        'Accepts both application/json (with Base64 strings or data:image/... URIs in images[]) and multipart/form-data binary uploads. Supports thinking_mode: "off" | "auto" | "minimal" | "low" | "medium" | "high" and returns live upstream thoughts.',
       snippet: `import base64
 import requests
 
@@ -39,22 +67,24 @@ resp = requests.post(
     headers={"Authorization": "Bearer YOUR_APP_PASSWORD"},
     json={
         "prompt": "Extract fields into JSON",
-        "model": "gemini-auto",   # gemini-pro | gemini-flash | gemini-thinking
-        "thinking": False,
+        "model": "gemini-2.5-pro",       # gemini-2.5-flash | gemini-2.5-pro | gemini-3.0-pro
+        "thinking_mode": "high",         # off | auto | minimal | low | medium | high
         "json_mode": True,
-        "images": [image_b64],    # accepts raw Base64 or "data:image/jpeg;base64,..."
+        "images": [image_b64],
     },
     timeout=90,
 )
-print(resp.json()["text"])`,
+payload = resp.json()
+print("Upstream thoughts:", payload.get("thoughts"))
+print("Output:", payload["text"])`,
     },
     {
       id: 'openai',
-      title: '02. OpenAI Chat Completions JSON Standard',
+      title: '03. OpenAI Chat Completions JSON Standard (with reasoning_effort)',
       endpoints: 'POST /v1/chat/completions · GET /v1/models',
       authSummary: 'Authorization: Bearer <APP_PASSWORD> · X-API-Key',
       description:
-        'Industry-standard application/json endpoint for official OpenAI Python/Node SDKs, LangChain, and LiteLLM. Supports system + multi-turn messages, data:/http(s) image_url blocks, response_format json_object/json_schema, and SSE streaming.',
+        'Compatible with official OpenAI SDKs, LangChain, and LiteLLM. Supports reasoning_effort ("minimal", "low", "medium", "high") or thinking_mode ("off"), returning upstream thoughts in message.reasoning_content.',
       snippet: `from openai import OpenAI
 
 client = OpenAI(
@@ -63,19 +93,21 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="gemini-auto",
+    model="gemini-2.5-flash-thinking",
+    reasoning_effort="high",  # minimal | low | medium | high
     messages=[{"role": "user", "content": "Return JSON with status='ok'"}],
     response_format={"type": "json_object"},
 )
-print(resp.choices[0].message.content)`,
+print("Reasoning trace:", getattr(resp.choices[0].message, "reasoning_content", None))
+print("Answer:", resp.choices[0].message.content)`,
     },
     {
       id: 'claude',
-      title: '03. Anthropic Claude Messages JSON Standard',
+      title: '04. Anthropic Claude Messages JSON Standard (with budget_tokens)',
       endpoints: 'POST /v1/messages · POST /v1/messages/count_tokens · GET /claude/v1/models',
       authSummary: 'x-api-key: <APP_PASSWORD> · Authorization: Bearer',
       description:
-        'Compatible with the official Anthropic SDK and Claude Code clients. Supports top-level system strings/blocks, base64 or URL image content blocks, extended thinking, and Anthropic SSE events.',
+        'Compatible with the official Anthropic SDK and Claude Code clients. Maps thinking.budget_tokens (<=1024 minimal, <=4096 low, <=16384 medium, >16384 high) and emits native {"type": "thinking", "thinking": ...} content blocks.',
       snippet: `import anthropic
 
 client = anthropic.Anthropic(
@@ -84,26 +116,31 @@ client = anthropic.Anthropic(
 )
 
 msg = client.messages.create(
-    model="gemini-auto",
-    max_tokens=1024,
+    model="gemini-2.5-pro",
+    max_tokens=4096,
+    thinking={"type": "enabled", "budget_tokens": 8192},
     system="Respond concisely.",
     messages=[{"role": "user", "content": "Summarize stateless gateways."}],
 )
-print(msg.content[0].text)`,
+for block in msg.content:
+    print(block.type, getattr(block, "thinking", None) or getattr(block, "text", None))`,
     },
     {
       id: 'gemini',
-      title: '04. Google Gemini Native v1beta JSON Standard',
+      title: '05. Google Gemini Native v1beta JSON Standard (with thinkingConfig)',
       endpoints: 'GET /v1beta/models · POST /v1beta/models/{model}:generateContent · :streamGenerateContent',
       authSummary: 'x-goog-api-key: <APP_PASSWORD> · ?key=<APP_PASSWORD>',
       description:
-        'Matches Google Generative Language v1beta REST & GenAI SDK schemas. Accepts systemInstruction, contents[] with inlineData base64 images, generationConfig.responseMimeType, and SSE streaming.',
-      snippet: `curl -X POST "${origin}/v1beta/models/gemini-auto:generateContent" \\
+        'Matches Google Generative Language v1beta REST & GenAI SDK schemas. Supports generationConfig.thinkingConfig (thinkingLevel: MINIMAL/LOW/MEDIUM/HIGH or thinkingBudget) and returns {"text": ..., "thought": true} parts.',
+      snippet: `curl -X POST "${origin}/v1beta/models/gemini-2.5-pro:generateContent" \\
   -H "x-goog-api-key: YOUR_APP_PASSWORD" \\
   -H "Content-Type: application/json" \\
   -d '{
     "contents": [{"role": "user", "parts": [{"text": "Hello Gemini!"}]}],
-    "generationConfig": {"responseMimeType": "application/json"}
+    "generationConfig": {
+      "responseMimeType": "application/json",
+      "thinkingConfig": {"thinkingLevel": "HIGH", "thinkingBudget": 24576}
+    }
   }'`,
     },
   ];

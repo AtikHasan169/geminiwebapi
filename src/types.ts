@@ -2,6 +2,8 @@ export type StudioView = 'playground' | 'models' | 'docs' | 'admin' | 'deploy';
 
 export type ApiProtocol = 'multipart' | 'openai' | 'claude' | 'gemini';
 
+export type ThinkingMode = 'off' | 'auto' | 'minimal' | 'low' | 'medium' | 'high';
+
 export interface AuthStatus {
   authRequired: boolean;
   authenticated: boolean;
@@ -10,8 +12,13 @@ export interface AuthStatus {
 export interface PublicModelInfo {
   id: string;
   displayName: string;
-  category: 'auto' | 'pro' | 'flash' | 'thinking' | 'other';
+  category: 'pro' | 'flash' | 'thinking' | 'research' | 'other';
   supportsThinking: boolean;
+  thinkingModes?: ThinkingMode[];
+  defaultThinkingMode?: ThinkingMode;
+  upstreamModelId?: string;
+  modelNumber?: number;
+  liveDiscovered?: boolean;
   supportsVision?: boolean;
   protocols?: ApiProtocol[];
   isAvailable?: boolean;
@@ -24,6 +31,12 @@ export interface ModelsResponse {
   liveDiscovered: boolean;
   accountSlot?: string;
   defaultModel?: string;
+  thinkingModes?: Array<{
+    id: ThinkingMode;
+    label: string;
+    description: string;
+    upstreamFlag: number;
+  }>;
 }
 
 export interface CookieStatus {
@@ -58,6 +71,7 @@ export interface HeaderRow {
 
 export type PresetKey =
   | 'multipart'
+  | 'fast-binary'
   | 'openai'
   | 'claude'
   | 'gemini'
@@ -68,5 +82,6 @@ export type PresetKey =
 export interface PlaygroundLaunchSpec {
   preset: PresetKey;
   model?: string;
+  thinkingMode?: ThinkingMode;
   nonce: number;
 }

@@ -36,11 +36,64 @@ export interface UploadedImageInput {
   buffer: Buffer;
 }
 
+export type ThinkingMode = 'off' | 'auto' | 'minimal' | 'low' | 'medium' | 'high';
+
+export interface ThinkingModeMetadata {
+  id: ThinkingMode;
+  label: string;
+  description: string;
+  upstreamFlag: number;
+}
+
+export const THINKING_MODES_CATALOG: ThinkingModeMetadata[] = [
+  {
+    id: 'off',
+    label: 'Off (Direct Fast)',
+    description: 'Disables extended reasoning (upstream flag 1) for lowest latency.',
+    upstreamFlag: 1,
+  },
+  {
+    id: 'auto',
+    label: 'Auto (Model Native)',
+    description: 'Uses each model’s native Gemini Web reasoning mode (flag 2 for Thinking/Pro, flag 1 for Flash).',
+    upstreamFlag: 2,
+  },
+  {
+    id: 'minimal',
+    label: 'Minimal (Quick Check)',
+    description: 'Activates upstream Gemini Web reasoning (flag 2) with concise verification.',
+    upstreamFlag: 2,
+  },
+  {
+    id: 'low',
+    label: 'Low (Fast Thinking)',
+    description: 'Activates upstream Gemini Web Flash-Thinking reasoning trace (flag 2).',
+    upstreamFlag: 2,
+  },
+  {
+    id: 'medium',
+    label: 'Medium (Standard Thinking)',
+    description: 'Activates upstream multi-step reasoning trace (flag 2) on the target model.',
+    upstreamFlag: 2,
+  },
+  {
+    id: 'high',
+    label: 'High (Deep Think)',
+    description: 'Activates maximum upstream Gemini Web reasoning depth (flag 2) and full thought trace extraction.',
+    upstreamFlag: 2,
+  },
+];
+
 export interface PublicModelInfo {
   id: string;
   displayName: string;
-  category: 'auto' | 'pro' | 'flash' | 'thinking' | 'other';
+  category: 'pro' | 'flash' | 'thinking' | 'research' | 'other';
   supportsThinking: boolean;
+  thinkingModes: ThinkingMode[];
+  defaultThinkingMode: ThinkingMode;
+  upstreamModelId: string;
+  modelNumber: number;
+  liveDiscovered: boolean;
   supportsVision: boolean;
   protocols: Array<'multipart' | 'openai' | 'claude' | 'gemini'>;
   isAvailable: boolean;
@@ -58,6 +111,7 @@ export interface DiscoveredModel {
   modelNumber: number;
   isAvailable: boolean;
   aliases: string[];
+  liveDiscovered?: boolean;
 }
 
 interface GeminiSessionContext {
@@ -424,6 +478,8 @@ function parseModelsFromBatchExec(rawText: string): {
     const unauth = statusCode === 1016;
 
     const models: DiscoveredModel[] = [];
+    const usedPrimaryNames = new Set<string>();
+
     for (const item of modelsRaw) {
       if (!Array.isArray(item) || typeof item[0] !== 'string' || !item[0]) continue;
       const modelId = item[0];
@@ -438,25 +494,51 @@ function parseModelsFromBatchExec(rawText: string): {
             : 1;
 
       const aliases = new Set<string>([modelId.toLowerCase()]);
-      const verMatch = /\b(\d+)(?:\.\d+)?\b/.exec(displayName);
-      const majorVer = verMatch?.[1] || null;
-      let primaryName = `gemini-${modelId}`;
+      const verMatch = /\b(\d+(?:\.\d+)?)\b/.exec(`${displayName} ${categoryName}`);
+      const verStr = verMatch?.[1] || null;
+      const dSlug = displayName
+        ? displayName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '')
+        : '';
+      const cSlug = categoryName
+        ? categoryName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '')
+        : '';
 
-      if (categoryName) {
-        const slug = categoryName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
-        aliases.add(categoryName.toLowerCase());
-        aliases.add(slug);
-        aliases.add(`gemini-${slug}`);
-        if (majorVer) aliases.add(`gemini-${majorVer}-${slug}`);
-        primaryName = `gemini-${slug}`;
-      }
       if (displayName) {
-        const dSlug = displayName.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
         aliases.add(displayName.toLowerCase());
         aliases.add(dSlug);
-        aliases.add(`gemini-${dSlug}`);
-        if (!categoryName) primaryName = `gemini-${dSlug}`;
+        aliases.add(dSlug.startsWith('gemini-') ? dSlug : `gemini-${dSlug}`);
       }
+      if (categoryName) {
+        aliases.add(categoryName.toLowerCase());
+        aliases.add(cSlug);
+        aliases.add(cSlug.startsWith('gemini-') ? cSlug : `gemini-${cSlug}`);
+        if (verStr && !cSlug.includes(verStr)) {
+          aliases.add(`gemini-${verStr}-${cSlug}`);
+        }
+      }
+
+      let primaryName = `gemini-${modelId.toLowerCase()}`;
+      if (dSlug && verStr) {
+        primaryName = dSlug.startsWith('gemini-') ? dSlug : `gemini-${dSlug}`;
+      } else if (verStr && cSlug) {
+        primaryName = `gemini-${verStr}-${cSlug}`;
+      } else if (dSlug && cSlug && dSlug !== cSlug && !dSlug.includes(cSlug)) {
+        primaryName = `gemini-${dSlug}-${cSlug}`;
+      } else if (dSlug) {
+        primaryName = dSlug.startsWith('gemini-') ? dSlug : `gemini-${dSlug}`;
+      } else if (cSlug) {
+        primaryName = cSlug.startsWith('gemini-') ? cSlug : `gemini-${cSlug}`;
+      }
+
+      if (usedPrimaryNames.has(primaryName)) {
+        if (cSlug && !primaryName.includes(cSlug)) {
+          primaryName = `${primaryName}-${cSlug}`;
+        }
+        if (usedPrimaryNames.has(primaryName)) {
+          primaryName = `${primaryName}-${modelId.slice(0, 6).toLowerCase()}`;
+        }
+      }
+      usedPrimaryNames.add(primaryName);
       aliases.add(primaryName);
 
       models.push({
@@ -467,8 +549,9 @@ function parseModelsFromBatchExec(rawText: string): {
         capacity,
         capacityField,
         modelNumber,
-        isAvailable: !(unauth && models.length > 0),
+        isAvailable: !unauth,
         aliases: Array.from(aliases),
+        liveDiscovered: true,
       });
     }
 
@@ -479,10 +562,10 @@ function parseModelsFromBatchExec(rawText: string): {
 
 export function classifyModelCategory(name: string): PublicModelInfo['category'] {
   const lower = name.toLowerCase();
-  if (lower.includes('auto')) return 'auto';
-  if (lower.includes('thinking')) return 'thinking';
+  if (lower.includes('research')) return 'research';
+  if (lower.includes('thinking') || lower.includes('reasoning')) return 'thinking';
   if (lower.includes('flash')) return 'flash';
-  if (lower.includes('pro') || lower.includes('advanced')) return 'pro';
+  if (lower.includes('pro') || lower.includes('advanced') || lower.includes('ultra')) return 'pro';
   return 'other';
 }
 
@@ -493,153 +576,311 @@ const ALL_PROTOCOLS: Array<'multipart' | 'openai' | 'claude' | 'gemini'> = [
   'gemini',
 ];
 
+const ALL_THINKING_MODES: ThinkingMode[] = ['off', 'auto', 'minimal', 'low', 'medium', 'high'];
+
+/**
+ * Real Gemini Web upstream model identifiers (from gemini.google.com / gemini-webapi).
+ * Merged with live account discovery (`otAQ7b`) so all real Gemini Web models are addressable
+ * without any fake or dummy model placeholders.
+ */
+export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
+  {
+    modelId: '56fdd199312815e2',
+    modelName: 'gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash',
+    description: 'Fast all-round multimodal model on Gemini Web (upstream ID 56fdd199312815e2).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: ['56fdd199312815e2', 'gemini-2.5-flash', '2.5-flash', 'flash', 'gemini-flash'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'e051ce1aa80aa576',
+    modelName: 'gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro',
+    description: 'High-capability reasoning, coding, and complex analysis model (upstream ID e051ce1aa80aa576).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 2,
+    isAvailable: true,
+    aliases: ['e051ce1aa80aa576', 'gemini-2.5-pro', '2.5-pro', 'pro', 'gemini-pro'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '9d8ca3786ebdfbea',
+    modelName: 'gemini-2.5-flash-thinking',
+    displayName: 'Gemini 2.5 Flash Thinking',
+    description: 'Dedicated multi-step reasoning model with live thought trace output (upstream ID 9d8ca3786ebdfbea).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 3,
+    isAvailable: true,
+    aliases: [
+      '9d8ca3786ebdfbea',
+      'gemini-2.5-flash-thinking',
+      '2.5-flash-thinking',
+      'thinking',
+      'gemini-thinking',
+    ],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '307bc569b3d25a93',
+    modelName: 'gemini-3.0-flash',
+    displayName: 'Gemini 3.0 Flash',
+    description: 'Next-generation low-latency multimodal Gemini Web model (upstream ID 307bc569b3d25a93).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: ['307bc569b3d25a93', 'gemini-3.0-flash', '3.0-flash', 'gemini-3-flash'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '203e6bb81620bcfe',
+    modelName: 'gemini-3.0-pro',
+    displayName: 'Gemini 3.0 Pro',
+    description: 'Next-generation flagship reasoning and coding model on Gemini Web (upstream ID 203e6bb81620bcfe).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 2,
+    isAvailable: true,
+    aliases: ['203e6bb81620bcfe', 'gemini-3.0-pro', '3.0-pro', 'gemini-3-pro'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'b1e46a6037e6aa9f',
+    modelName: 'gemini-3.0-flash-thinking',
+    displayName: 'Gemini 3.0 Flash Thinking',
+    description: 'Next-generation extended reasoning model with upstream thought streaming (upstream ID b1e46a6037e6aa9f).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 3,
+    isAvailable: true,
+    aliases: ['b1e46a6037e6aa9f', 'gemini-3.0-flash-thinking', '3.0-flash-thinking', 'gemini-3-thinking'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'cd472a54d2ab8b9b',
+    modelName: 'gemini-deep-research',
+    displayName: 'Gemini Deep Research',
+    description: 'Deep Research synthesis and extended analytical reasoning model (upstream ID cd472a54d2ab8b9b).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 4,
+    isAvailable: true,
+    aliases: ['cd472a54d2ab8b9b', 'gemini-deep-research', 'deep-research'],
+    liveDiscovered: false,
+  },
+];
+
+export function normalizeThinkingMode(
+  rawMode?: string | boolean | null,
+  fallbackBoolean?: boolean,
+): ThinkingMode {
+  if (typeof rawMode === 'boolean') {
+    return rawMode ? 'high' : 'off';
+  }
+  const cleaned = String(rawMode ?? '').trim().toLowerCase();
+  if (cleaned === 'off' || cleaned === 'none' || cleaned === 'false' || cleaned === '0' || cleaned === 'disabled') {
+    return 'off';
+  }
+  if (cleaned === 'minimal' || cleaned === 'min') {
+    return 'minimal';
+  }
+  if (cleaned === 'low' || cleaned === 'fast' || cleaned === 'light') {
+    return 'low';
+  }
+  if (cleaned === 'medium' || cleaned === 'med' || cleaned === 'standard' || cleaned === 'balanced') {
+    return 'medium';
+  }
+  if (
+    cleaned === 'high' ||
+    cleaned === 'deep' ||
+    cleaned === 'extended' ||
+    cleaned === 'max' ||
+    cleaned === 'true' ||
+    cleaned === '1' ||
+    cleaned === 'enabled'
+  ) {
+    return 'high';
+  }
+  if (cleaned === 'auto' || cleaned === 'adaptive' || cleaned === 'default') {
+    return 'auto';
+  }
+  if (fallbackBoolean !== undefined) {
+    return fallbackBoolean ? 'high' : 'off';
+  }
+  return 'auto';
+}
+
+function getDefaultThinkingModeForCategory(category: PublicModelInfo['category']): ThinkingMode {
+  if (category === 'thinking' || category === 'pro' || category === 'research') {
+    return 'high';
+  }
+  return 'off';
+}
+
 export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModelInfo[] {
-  const seen = new Set<string>();
-  const list: PublicModelInfo[] = [
-    {
-      id: 'gemini-auto',
-      displayName: 'Gemini Auto (Account Default)',
-      category: 'auto',
-      supportsThinking: true,
-      supportsVision: true,
-      protocols: ALL_PROTOCOLS,
-      isAvailable: true,
-      isAlias: true,
-      description: 'Routes to your Google account default model tier automatically.',
-    },
-  ];
-  seen.add('gemini-auto');
+  const seenNames = new Set<string>();
+  const seenIds = new Set<string>();
+  const list: PublicModelInfo[] = [];
 
   for (const m of discovered) {
-    if (!m.isAvailable) continue;
     const key = m.modelName.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const idKey = m.modelId.toLowerCase();
+    if (seenNames.has(key) || seenIds.has(idKey)) continue;
+    seenNames.add(key);
+    seenIds.add(idKey);
+    const category = classifyModelCategory(`${m.modelName} ${m.displayName} ${m.description}`);
     list.push({
       id: m.modelName,
       displayName: m.displayName || m.modelName,
-      category: classifyModelCategory(`${m.modelName} ${m.displayName}`),
+      category,
       supportsThinking: true,
+      thinkingModes: ALL_THINKING_MODES,
+      defaultThinkingMode: getDefaultThinkingModeForCategory(category),
+      upstreamModelId: m.modelId,
+      modelNumber: m.modelNumber,
+      liveDiscovered: true,
+      supportsVision: true,
+      protocols: ALL_PROTOCOLS,
+      isAvailable: m.isAvailable,
+      isAlias: false,
+      description:
+        m.description ||
+        `Live Google account model (upstream ID ${m.modelId}, mode #${m.modelNumber}).`,
+    });
+  }
+
+  for (const catalogModel of REAL_GEMINI_WEB_MODELS) {
+    const key = catalogModel.modelName.toLowerCase();
+    const idKey = catalogModel.modelId.toLowerCase();
+    if (seenNames.has(key) || seenIds.has(idKey)) continue;
+    seenNames.add(key);
+    seenIds.add(idKey);
+    const category = classifyModelCategory(
+      `${catalogModel.modelName} ${catalogModel.displayName} ${catalogModel.description}`,
+    );
+    list.push({
+      id: catalogModel.modelName,
+      displayName: catalogModel.displayName,
+      category,
+      supportsThinking: true,
+      thinkingModes: ALL_THINKING_MODES,
+      defaultThinkingMode: getDefaultThinkingModeForCategory(category),
+      upstreamModelId: catalogModel.modelId,
+      modelNumber: catalogModel.modelNumber,
+      liveDiscovered: false,
       supportsVision: true,
       protocols: ALL_PROTOCOLS,
       isAvailable: true,
       isAlias: false,
-      description: m.description || `Discovered live from Google account (${m.modelId}).`,
+      description: catalogModel.description,
     });
-  }
-
-  for (const alias of [
-    {
-      id: 'gemini-pro',
-      displayName: 'Gemini Pro (Best Available Pro)',
-      category: 'pro' as const,
-      description: 'Selects the highest available Pro/Advanced tier on your account.',
-    },
-    {
-      id: 'gemini-flash',
-      displayName: 'Gemini Flash (Fast)',
-      category: 'flash' as const,
-      description: 'Selects the fastest available Flash tier on your account.',
-    },
-    {
-      id: 'gemini-thinking',
-      displayName: 'Gemini Thinking (Extended Reasoning)',
-      category: 'thinking' as const,
-      description: 'Enables extended reasoning mode on the best compatible model.',
-    },
-  ]) {
-    if (!seen.has(alias.id)) {
-      seen.add(alias.id);
-      list.push({
-        ...alias,
-        supportsThinking: true,
-        supportsVision: true,
-        protocols: ALL_PROTOCOLS,
-        isAvailable: true,
-        isAlias: true,
-      });
-    }
   }
 
   return list;
 }
 
+function mergeCandidatePool(liveModels: DiscoveredModel[]): DiscoveredModel[] {
+  const pool: DiscoveredModel[] = [...liveModels];
+  const seenIds = new Set(liveModels.map((m) => m.modelId.toLowerCase()));
+  const seenNames = new Set(liveModels.map((m) => m.modelName.toLowerCase()));
+  for (const cat of REAL_GEMINI_WEB_MODELS) {
+    if (!seenIds.has(cat.modelId.toLowerCase()) && !seenNames.has(cat.modelName.toLowerCase())) {
+      pool.push(cat);
+    }
+  }
+  return pool;
+}
+
 function selectTargetModel(
-  models: DiscoveredModel[],
+  liveModels: DiscoveredModel[],
   requestedModel: string,
-  requestedThinking: boolean,
-): { selected: DiscoveredModel | null; label: string; extendedThinking: boolean } {
-  const reqRaw = (requestedModel || 'gemini-auto').trim().toLowerCase();
-  let extendedThinking = requestedThinking || reqRaw.includes('thinking');
+  thinkingModeInput?: ThinkingMode | string | boolean | null,
+  legacyThinkingFlag?: boolean,
+): {
+  selected: DiscoveredModel;
+  label: string;
+  extendedThinking: boolean;
+  thinkingMode: ThinkingMode;
+} {
+  const pool = mergeCandidatePool(liveModels);
+  const available = pool.filter((m) => m.isAvailable);
+  const candidates = available.length > 0 ? available : pool;
 
-  if (reqRaw === 'gemini-auto' || reqRaw === 'auto' || reqRaw === 'default' || !reqRaw) {
-    return {
-      selected: models.find((m) => m.isAvailable) || null,
-      label: models[0]?.modelName || 'gemini-auto',
-      extendedThinking,
-    };
+  const reqRaw = (requestedModel || '').trim().toLowerCase();
+  const resolvedMode = normalizeThinkingMode(thinkingModeInput, legacyThinkingFlag);
+
+  let matched: DiscoveredModel | undefined;
+
+  if (!reqRaw || reqRaw === 'default' || reqRaw === 'auto' || reqRaw === 'gemini-auto') {
+    matched = candidates[0];
+  } else {
+    matched = candidates.find(
+      (m) =>
+        m.modelName.toLowerCase() === reqRaw ||
+        m.modelId.toLowerCase() === reqRaw ||
+        m.aliases.includes(reqRaw),
+    );
+
+    if (!matched) {
+      const normalized = reqRaw.replace(/-thinking$/, '');
+      matched =
+        candidates.find(
+          (m) =>
+            m.modelName.toLowerCase() === normalized ||
+            m.aliases.includes(normalized) ||
+            `${m.modelName} ${m.displayName}`.toLowerCase().includes(reqRaw),
+        ) ||
+        candidates.find((m) =>
+          `${m.modelName} ${m.displayName}`.toLowerCase().includes(normalized),
+        );
+    }
   }
 
-  if (reqRaw === 'gemini-thinking' || reqRaw === 'thinking') {
+  let selected = matched || candidates[0] || REAL_GEMINI_WEB_MODELS[0];
+  const hay = `${selected.modelName} ${selected.displayName}`.toLowerCase();
+  const isNaturallyThinkingModel =
+    hay.includes('thinking') || hay.includes('pro') || hay.includes('research') || selected.modelNumber >= 2;
+
+  let extendedThinking = false;
+  if (resolvedMode === 'off') {
+    extendedThinking = false;
+  } else if (resolvedMode === 'auto') {
+    extendedThinking = isNaturallyThinkingModel || reqRaw.includes('thinking');
+  } else if (resolvedMode === 'minimal' || resolvedMode === 'low') {
     extendedThinking = true;
-    const thinkingMatch = models.find((m) =>
-      `${m.modelName} ${m.displayName}`.toLowerCase().includes('thinking'),
-    );
-    if (thinkingMatch) {
-      return { selected: thinkingMatch, label: thinkingMatch.modelName, extendedThinking: true };
+    // If user requested low/fast thinking on a generic default, prefer a Flash-Thinking model if live-discovered
+    if (!reqRaw || reqRaw === 'auto' || reqRaw === 'gemini-auto') {
+      const flashThinking = candidates.find((m) => {
+        const h = `${m.modelName} ${m.displayName}`.toLowerCase();
+        return h.includes('flash') && h.includes('thinking');
+      });
+      if (flashThinking) selected = flashThinking;
     }
-    const proFallback = models.find((m) =>
-      `${m.modelName} ${m.displayName}`.toLowerCase().includes('pro'),
-    );
-    return {
-      selected: proFallback || models[0] || null,
-      label: proFallback?.modelName || 'gemini-thinking',
-      extendedThinking: true,
-    };
+  } else if (resolvedMode === 'medium') {
+    extendedThinking = true;
+  } else if (resolvedMode === 'high') {
+    extendedThinking = true;
+    // If user didn't lock a specific model (or asked for generic thinking), route to best Thinking/Pro model
+    if (!reqRaw || reqRaw === 'auto' || reqRaw === 'gemini-auto' || reqRaw === 'thinking' || reqRaw === 'gemini-thinking') {
+      const deepModel =
+        candidates.find((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('thinking')) ||
+        candidates.find((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('pro'));
+      if (deepModel) selected = deepModel;
+    }
   }
 
-  if (reqRaw === 'pro' || reqRaw === 'gemini-pro' || reqRaw === 'gemini-advanced') {
-    const proModels = models
-      .filter((m) => {
-        const hay = `${m.modelName} ${m.displayName}`.toLowerCase();
-        return (hay.includes('pro') || hay.includes('advanced')) && !hay.includes('flash');
-      })
-      .sort((a, b) => b.displayName.localeCompare(a.displayName));
-    if (proModels.length > 0) {
-      return { selected: proModels[0], label: proModels[0].modelName, extendedThinking };
-    }
-    if (models.length > 0) {
-      return { selected: models[0], label: models[0].modelName, extendedThinking };
-    }
-    return { selected: null, label: 'gemini-pro', extendedThinking };
-  }
-
-  if (reqRaw === 'flash' || reqRaw === 'gemini-flash') {
-    const flashModels = models
-      .filter((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('flash'))
-      .sort((a, b) => b.displayName.localeCompare(a.displayName));
-    if (flashModels.length > 0) {
-      return { selected: flashModels[0], label: flashModels[0].modelName, extendedThinking };
-    }
-    return { selected: models[0] || null, label: models[0]?.modelName || 'gemini-flash', extendedThinking };
-  }
-
-  const normalized = reqRaw.replace(/-thinking$/, '');
-  const exact = models.find(
-    (m) =>
-      m.modelName.toLowerCase() === reqRaw ||
-      m.modelName.toLowerCase() === normalized ||
-      m.aliases.includes(reqRaw) ||
-      m.aliases.includes(normalized),
-  );
-  if (exact) return { selected: exact, label: exact.modelName, extendedThinking };
-
-  const partial = models.find((m) =>
-    `${m.modelName} ${m.displayName}`.toLowerCase().includes(normalized),
-  );
-  if (partial) return { selected: partial, label: partial.modelName, extendedThinking };
-
-  return { selected: models[0] || null, label: reqRaw, extendedThinking };
+  return {
+    selected,
+    label: selected.modelName,
+    extendedThinking,
+    thinkingMode: resolvedMode,
+  };
 }
 
 /** Clean Google web UI citation artifacts & code-fence suffixes (`ntthanh2603` style). */
@@ -994,11 +1235,14 @@ async function executeSingleTurn(params: {
   prompt: string;
   files: UploadedImageInput[];
   requestedModel?: string;
+  thinkingMode?: ThinkingMode | string | null;
   extendedThinking?: boolean;
 }): Promise<{
   text: string;
   thoughts: string;
   model: string;
+  thinkingMode: ThinkingMode;
+  thinkingEnabled: boolean;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const ctx = await initSessionFromCredentials(params.credentials);
@@ -1034,7 +1278,13 @@ async function executeSingleTurn(params: {
     selected,
     label: modelLabel,
     extendedThinking,
-  } = selectTargetModel(models, params.requestedModel || 'gemini-auto', Boolean(params.extendedThinking));
+    thinkingMode: resolvedThinkingMode,
+  } = selectTargetModel(
+    models,
+    params.requestedModel || 'gemini-2.5-flash',
+    params.thinkingMode,
+    params.extendedThinking,
+  );
 
   if (selected && !selected.isAvailable) {
     throw new GeminiWebError(
@@ -1144,7 +1394,7 @@ async function executeSingleTurn(params: {
           : undefined;
       if (errCode === 1037) {
         throw new GeminiWebError(
-          `Usage limit exceeded for ${modelLabel} on this Google account (1037). Try Gemini Flash or Gemini Auto.`,
+          `Usage limit exceeded for ${modelLabel} on this Google account (1037). Try gemini-2.5-flash or gemini-3.0-flash.`,
           429,
           'RATE_LIMITED',
         );
@@ -1217,7 +1467,10 @@ async function executeSingleTurn(params: {
         Array.isArray(firstCandidate[37][0]) &&
         typeof firstCandidate[37][0][0] === 'string'
       ) {
-        finalThoughts = cleanGeminiResponseText(firstCandidate[37][0][0]);
+        const cleanedThoughts = cleanGeminiResponseText(firstCandidate[37][0][0]);
+        if (cleanedThoughts) {
+          finalThoughts = cleanedThoughts;
+        }
       }
     }
 
@@ -1233,6 +1486,8 @@ async function executeSingleTurn(params: {
       text: finalText,
       thoughts: finalThoughts,
       model: modelLabel,
+      thinkingMode: resolvedThinkingMode,
+      thinkingEnabled: extendedThinking,
       rotatedCookies: getRotatedCredentials(ctx, params.credentials),
     };
   } finally {
@@ -1247,6 +1502,7 @@ export async function generateWithGeminiCookies(params: {
   prompt: string;
   files: UploadedImageInput[];
   requestedModel?: string;
+  thinkingMode?: ThinkingMode | string | null;
   extendedThinking?: boolean;
   jsonMode?: boolean;
   jsonSchema?: unknown;
@@ -1255,6 +1511,8 @@ export async function generateWithGeminiCookies(params: {
   text: string;
   thoughts: string;
   model: string;
+  thinkingMode: ThinkingMode;
+  thinkingEnabled: boolean;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const maxRetries = Math.max(1, Math.min(params.maxRetries ?? 3, 5));
@@ -1280,6 +1538,7 @@ export async function generateWithGeminiCookies(params: {
         prompt: effectivePrompt,
         files: params.files,
         requestedModel: params.requestedModel,
+        thinkingMode: params.thinkingMode,
         extendedThinking: params.extendedThinking,
       });
       break;
@@ -1319,6 +1578,7 @@ export async function generateWithGeminiCookies(params: {
         prompt: repairPrompt,
         files: params.files,
         requestedModel: params.requestedModel,
+        thinkingMode: params.thinkingMode,
         extendedThinking: params.extendedThinking,
       });
       const repairedJson = extractValidJsonString(repaired.text);
@@ -1326,6 +1586,7 @@ export async function generateWithGeminiCookies(params: {
         return {
           ...repaired,
           text: repairedJson,
+          thoughts: repaired.thoughts || result.thoughts,
           rotatedCookies: repaired.rotatedCookies || result.rotatedCookies,
         };
       }

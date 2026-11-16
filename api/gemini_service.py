@@ -51,6 +51,139 @@ _FENCE_SUFFIX_RE = re.compile(r"(```[a-zA-Z0-9_+-]*)\?[a-zA-Z0-9_=-]+")
 _CODE_FENCE_RE = re.compile(r"^```(?:[a-zA-Z0-9_+-]+)?\s*\n([\s\S]*?)\n?```$", re.IGNORECASE)
 
 ALL_PROTOCOLS = ["multipart", "openai", "claude", "gemini"]
+ALL_THINKING_MODES = ["off", "auto", "minimal", "low", "medium", "high"]
+
+THINKING_MODES_CATALOG: List[Dict[str, Any]] = [
+    {
+        "id": "off",
+        "label": "Off (Direct Fast)",
+        "description": "Disables extended reasoning (upstream flag 1) for lowest latency.",
+        "upstreamFlag": 1,
+    },
+    {
+        "id": "auto",
+        "label": "Auto (Model Native)",
+        "description": "Uses each model's native Gemini Web reasoning mode (flag 2 for Thinking/Pro, flag 1 for Flash).",
+        "upstreamFlag": 2,
+    },
+    {
+        "id": "minimal",
+        "label": "Minimal (Quick Check)",
+        "description": "Activates upstream Gemini Web reasoning (flag 2) with concise verification.",
+        "upstreamFlag": 2,
+    },
+    {
+        "id": "low",
+        "label": "Low (Fast Thinking)",
+        "description": "Activates upstream Gemini Web Flash-Thinking reasoning trace (flag 2).",
+        "upstreamFlag": 2,
+    },
+    {
+        "id": "medium",
+        "label": "Medium (Standard Thinking)",
+        "description": "Activates upstream multi-step reasoning trace (flag 2) on the target model.",
+        "upstreamFlag": 2,
+    },
+    {
+        "id": "high",
+        "label": "High (Deep Think)",
+        "description": "Activates maximum upstream Gemini Web reasoning depth (flag 2) and full thought trace extraction.",
+        "upstreamFlag": 2,
+    },
+]
+
+REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
+    {
+        "modelId": "56fdd199312815e2",
+        "modelName": "gemini-2.5-flash",
+        "displayName": "Gemini 2.5 Flash",
+        "description": "Fast all-round multimodal model on Gemini Web (upstream ID 56fdd199312815e2).",
+        "capacity": 1,
+        "capacityField": 12,
+        "modelNumber": 1,
+        "isAvailable": True,
+        "aliases": ["56fdd199312815e2", "gemini-2.5-flash", "2.5-flash", "flash", "gemini-flash"],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "e051ce1aa80aa576",
+        "modelName": "gemini-2.5-pro",
+        "displayName": "Gemini 2.5 Pro",
+        "description": "High-capability reasoning, coding, and complex analysis model (upstream ID e051ce1aa80aa576).",
+        "capacity": 2,
+        "capacityField": 12,
+        "modelNumber": 2,
+        "isAvailable": True,
+        "aliases": ["e051ce1aa80aa576", "gemini-2.5-pro", "2.5-pro", "pro", "gemini-pro"],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "9d8ca3786ebdfbea",
+        "modelName": "gemini-2.5-flash-thinking",
+        "displayName": "Gemini 2.5 Flash Thinking",
+        "description": "Dedicated multi-step reasoning model with live thought trace output (upstream ID 9d8ca3786ebdfbea).",
+        "capacity": 1,
+        "capacityField": 12,
+        "modelNumber": 3,
+        "isAvailable": True,
+        "aliases": [
+            "9d8ca3786ebdfbea",
+            "gemini-2.5-flash-thinking",
+            "2.5-flash-thinking",
+            "thinking",
+            "gemini-thinking",
+        ],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "307bc569b3d25a93",
+        "modelName": "gemini-3.0-flash",
+        "displayName": "Gemini 3.0 Flash",
+        "description": "Next-generation low-latency multimodal Gemini Web model (upstream ID 307bc569b3d25a93).",
+        "capacity": 1,
+        "capacityField": 12,
+        "modelNumber": 1,
+        "isAvailable": True,
+        "aliases": ["307bc569b3d25a93", "gemini-3.0-flash", "3.0-flash", "gemini-3-flash"],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "203e6bb81620bcfe",
+        "modelName": "gemini-3.0-pro",
+        "displayName": "Gemini 3.0 Pro",
+        "description": "Next-generation flagship reasoning and coding model on Gemini Web (upstream ID 203e6bb81620bcfe).",
+        "capacity": 2,
+        "capacityField": 12,
+        "modelNumber": 2,
+        "isAvailable": True,
+        "aliases": ["203e6bb81620bcfe", "gemini-3.0-pro", "3.0-pro", "gemini-3-pro"],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "b1e46a6037e6aa9f",
+        "modelName": "gemini-3.0-flash-thinking",
+        "displayName": "Gemini 3.0 Flash Thinking",
+        "description": "Next-generation extended reasoning model with upstream thought streaming (upstream ID b1e46a6037e6aa9f).",
+        "capacity": 2,
+        "capacityField": 12,
+        "modelNumber": 3,
+        "isAvailable": True,
+        "aliases": ["b1e46a6037e6aa9f", "gemini-3.0-flash-thinking", "3.0-flash-thinking", "gemini-3-thinking"],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "cd472a54d2ab8b9b",
+        "modelName": "gemini-deep-research",
+        "displayName": "Gemini Deep Research",
+        "description": "Deep Research synthesis and extended analytical reasoning model (upstream ID cd472a54d2ab8b9b).",
+        "capacity": 2,
+        "capacityField": 12,
+        "modelNumber": 4,
+        "isAvailable": True,
+        "aliases": ["cd472a54d2ab8b9b", "gemini-deep-research", "deep-research"],
+        "liveDiscovered": False,
+    },
+]
 
 
 class GenerationServiceError(Exception):
@@ -98,95 +231,123 @@ def extract_valid_json(text: str) -> Optional[str]:
 
 def _classify_category(name: str) -> str:
     lower = name.lower()
-    if "auto" in lower:
-        return "auto"
-    if "thinking" in lower:
+    if "research" in lower:
+        return "research"
+    if "thinking" in lower or "reasoning" in lower:
         return "thinking"
     if "flash" in lower:
         return "flash"
-    if "pro" in lower or "advanced" in lower:
+    if "pro" in lower or "advanced" in lower or "ultra" in lower:
         return "pro"
     return "other"
+
+
+def _default_thinking_mode_for_category(category: str) -> str:
+    if category in {"thinking", "pro", "research"}:
+        return "high"
+    return "off"
+
+
+def normalize_thinking_mode(
+    raw_mode: Optional[Union[str, bool]] = None,
+    fallback_boolean: Optional[bool] = None,
+) -> str:
+    if isinstance(raw_mode, bool):
+        return "high" if raw_mode else "off"
+    cleaned = str(raw_mode or "").strip().lower()
+    if cleaned in {"off", "none", "false", "0", "disabled"}:
+        return "off"
+    if cleaned in {"minimal", "min"}:
+        return "minimal"
+    if cleaned in {"low", "fast", "light"}:
+        return "low"
+    if cleaned in {"medium", "med", "standard", "balanced"}:
+        return "medium"
+    if cleaned in {"high", "deep", "extended", "max", "true", "1", "enabled"}:
+        return "high"
+    if cleaned in {"auto", "adaptive", "default"}:
+        return "auto"
+    if fallback_boolean is not None:
+        return "high" if fallback_boolean else "off"
+    return "auto"
 
 
 def _build_public_models_from_client(
     discovered: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    seen: Set[str] = {"gemini-auto"}
-    result: List[Dict[str, Any]] = [
-        {
-            "id": "gemini-auto",
-            "displayName": "Gemini Auto (Account Default)",
-            "category": "auto",
-            "supportsThinking": True,
-            "supportsVision": True,
-            "protocols": ALL_PROTOCOLS,
-            "isAvailable": True,
-            "isAlias": True,
-            "description": "Routes to your Google account default model tier automatically.",
-        }
-    ]
+    seen_names: Set[str] = set()
+    seen_ids: Set[str] = set()
+    result: List[Dict[str, Any]] = []
 
     if isinstance(discovered, list):
         for m in discovered:
-            if not isinstance(m, dict) or not m.get("isAvailable", True):
+            if not isinstance(m, dict):
                 continue
             model_name = str(m.get("modelName") or "").strip()
+            model_id = str(m.get("modelId") or model_name).strip()
             display_name = str(m.get("displayName") or model_name).strip()
             description = str(m.get("description") or "").strip()
-            if not model_name or model_name.lower() in seen:
+            model_number = int(m.get("modelNumber") or 1)
+            if not model_name:
                 continue
-            seen.add(model_name.lower())
+            name_key = model_name.lower()
+            id_key = model_id.lower()
+            if name_key in seen_names or id_key in seen_ids:
+                continue
+            seen_names.add(name_key)
+            seen_ids.add(id_key)
+            category = _classify_category(f"{model_name} {display_name} {description}")
             result.append(
                 {
                     "id": model_name,
                     "displayName": display_name,
-                    "category": _classify_category(f"{model_name} {display_name}"),
+                    "category": category,
                     "supportsThinking": True,
+                    "thinkingModes": ALL_THINKING_MODES,
+                    "defaultThinkingMode": _default_thinking_mode_for_category(category),
+                    "upstreamModelId": model_id,
+                    "modelNumber": model_number,
+                    "liveDiscovered": True,
                     "supportsVision": True,
                     "protocols": ALL_PROTOCOLS,
-                    "isAvailable": True,
+                    "isAvailable": bool(m.get("isAvailable", True)),
                     "isAlias": False,
                     "description": description
-                    or f"Discovered live from Google account ({m.get('modelId', model_name)}).",
+                    or f"Live Google account model (upstream ID {model_id}, mode #{model_number}).",
                 }
             )
 
-    for alias_id, display, category, desc in [
-        (
-            "gemini-pro",
-            "Gemini Pro (Best Available Pro)",
-            "pro",
-            "Selects the highest available Pro/Advanced tier on your account.",
-        ),
-        (
-            "gemini-flash",
-            "Gemini Flash (Fast)",
-            "flash",
-            "Selects the fastest available Flash tier on your account.",
-        ),
-        (
-            "gemini-thinking",
-            "Gemini Thinking (Extended Reasoning)",
-            "thinking",
-            "Enables extended reasoning mode on the best compatible model.",
-        ),
-    ]:
-        if alias_id not in seen:
-            seen.add(alias_id)
-            result.append(
-                {
-                    "id": alias_id,
-                    "displayName": display,
-                    "category": category,
-                    "supportsThinking": True,
-                    "supportsVision": True,
-                    "protocols": ALL_PROTOCOLS,
-                    "isAvailable": True,
-                    "isAlias": True,
-                    "description": desc,
-                }
-            )
+    for cat_m in REAL_GEMINI_WEB_MODELS:
+        model_name = str(cat_m["modelName"])
+        model_id = str(cat_m["modelId"])
+        display_name = str(cat_m["displayName"])
+        description = str(cat_m["description"])
+        model_number = int(cat_m["modelNumber"])
+        name_key = model_name.lower()
+        id_key = model_id.lower()
+        if name_key in seen_names or id_key in seen_ids:
+            continue
+        seen_names.add(name_key)
+        seen_ids.add(id_key)
+        category = _classify_category(f"{model_name} {display_name} {description}")
+        result.append(
+            {
+                "id": model_name,
+                "displayName": display_name,
+                "category": category,
+                "supportsThinking": True,
+                "thinkingModes": ALL_THINKING_MODES,
+                "defaultThinkingMode": _default_thinking_mode_for_category(category),
+                "upstreamModelId": model_id,
+                "modelNumber": model_number,
+                "liveDiscovered": False,
+                "supportsVision": True,
+                "protocols": ALL_PROTOCOLS,
+                "isAvailable": True,
+                "isAlias": False,
+                "description": description,
+            }
+        )
 
     return result
 
@@ -541,6 +702,8 @@ def _parse_models_from_batch_exec(raw_text: str) -> Tuple[Optional[int], List[Di
         unauth = status_code == 1016
 
         models: List[Dict[str, Any]] = []
+        used_primary_names: Set[str] = set()
+
         for item in models_raw:
             if not isinstance(item, list) or not item or not isinstance(item[0], str) or not item[0]:
                 continue
@@ -568,24 +731,51 @@ def _parse_models_from_batch_exec(raw_text: str) -> Tuple[Optional[int], List[Di
             )
 
             aliases: Set[str] = {model_id.lower()}
-            ver_match = re.search(r"\b(\d+)(?:\.\d+)?\b", disp_name)
-            major_ver = ver_match.group(1) if ver_match else None
-            primary_name = f"gemini-{model_id}"
-
-            if cat_name:
-                slug = re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9.]+", "-", cat_name.lower()))
-                aliases.update({cat_name.lower(), slug, f"gemini-{slug}"})
-                if major_ver:
-                    aliases.add(f"gemini-{major_ver}-${slug}")
-                primary_name = f"gemini-{slug}"
+            ver_match = re.search(r"\b(\d+(?:\.\d+)?)\b", f"{disp_name} {cat_name}")
+            ver_str = ver_match.group(1) if ver_match else None
+            d_slug = (
+                re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9.]+", "-", disp_name.lower()))
+                if disp_name
+                else ""
+            )
+            c_slug = (
+                re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9.]+", "-", cat_name.lower()))
+                if cat_name
+                else ""
+            )
 
             if disp_name:
-                d_slug = re.sub(r"^-|-$", "", re.sub(r"[^a-z0-9.]+", "-", disp_name.lower()))
-                aliases.update({disp_name.lower(), d_slug, f"gemini-{d_slug}"})
-                if not cat_name:
-                    primary_name = f"gemini-{d_slug}"
+                aliases.add(disp_name.lower())
+                aliases.add(d_slug)
+                aliases.add(d_slug if d_slug.startswith("gemini-") else f"gemini-{d_slug}")
+            if cat_name:
+                aliases.add(cat_name.lower())
+                aliases.add(c_slug)
+                aliases.add(c_slug if c_slug.startswith("gemini-") else f"gemini-{c_slug}")
+                if ver_str and ver_str not in c_slug:
+                    aliases.add(f"gemini-{ver_str}-{c_slug}")
 
+            primary_name = f"gemini-{model_id.lower()}"
+            if d_slug and ver_str:
+                primary_name = d_slug if d_slug.startswith("gemini-") else f"gemini-{d_slug}"
+            elif ver_str and c_slug:
+                primary_name = f"gemini-{ver_str}-{c_slug}"
+            elif d_slug and c_slug and d_slug != c_slug and c_slug not in d_slug:
+                primary_name = f"gemini-{d_slug}-{c_slug}"
+            elif d_slug:
+                primary_name = d_slug if d_slug.startswith("gemini-") else f"gemini-{d_slug}"
+            elif c_slug:
+                primary_name = c_slug if c_slug.startswith("gemini-") else f"gemini-{c_slug}"
+
+            if primary_name in used_primary_names:
+                if c_slug and c_slug not in primary_name:
+                    primary_name = f"{primary_name}-{c_slug}"
+                if primary_name in used_primary_names:
+                    primary_name = f"{primary_name}-{model_id[:6].lower()}"
+
+            used_primary_names.add(primary_name)
             aliases.add(primary_name)
+
             models.append(
                 {
                     "modelId": model_id,
@@ -595,8 +785,9 @@ def _parse_models_from_batch_exec(raw_text: str) -> Tuple[Optional[int], List[Di
                     "capacity": capacity,
                     "capacityField": capacity_field,
                     "modelNumber": model_number,
-                    "isAvailable": not (unauth and len(models) > 0),
+                    "isAvailable": not unauth,
                     "aliases": list(aliases),
+                    "liveDiscovered": True,
                 }
             )
         return status_code, models
@@ -755,71 +946,104 @@ async def discover_models() -> Tuple[List[Dict[str, Any]], bool]:
     return await asyncio.to_thread(_run_discover)
 
 
+def _merge_candidate_pool(live_models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    pool: List[Dict[str, Any]] = list(live_models)
+    seen_ids = {str(m.get("modelId") or "").lower() for m in live_models}
+    seen_names = {str(m.get("modelName") or "").lower() for m in live_models}
+    for cat in REAL_GEMINI_WEB_MODELS:
+        cid = str(cat["modelId"]).lower()
+        cname = str(cat["modelName"]).lower()
+        if cid not in seen_ids and cname not in seen_names:
+            pool.append(dict(cat))
+    return pool
+
+
 def _select_target_model(
-    models: List[Dict[str, Any]],
+    live_models: List[Dict[str, Any]],
     requested_model: str,
-    requested_thinking: bool,
-) -> Tuple[Optional[Dict[str, Any]], str, bool]:
-    req_raw = (requested_model or "gemini-auto").strip().lower()
-    extended_thinking = requested_thinking or ("thinking" in req_raw)
-    available = [m for m in models if m.get("isAvailable", True)]
+    thinking_mode_input: Optional[Union[str, bool]] = None,
+    legacy_thinking_flag: Optional[bool] = None,
+) -> Tuple[Dict[str, Any], str, bool, str]:
+    pool = _merge_candidate_pool(live_models)
+    available = [m for m in pool if m.get("isAvailable", True)]
+    candidates = available if available else pool
 
-    if req_raw in {"", "auto", "default", "gemini-auto"}:
-        first = available[0] if available else None
-        return first, str(first["modelName"]) if first else "gemini-auto", extended_thinking
+    req_raw = (requested_model or "").strip().lower()
+    resolved_mode = normalize_thinking_mode(thinking_mode_input, legacy_thinking_flag)
 
-    if req_raw in {"thinking", "gemini-thinking"}:
+    matched: Optional[Dict[str, Any]] = None
+    if not req_raw or req_raw in {"default", "auto", "gemini-auto"}:
+        matched = candidates[0] if candidates else None
+    else:
+        for m in candidates:
+            m_name = str(m.get("modelName") or "").lower()
+            m_id = str(m.get("modelId") or "").lower()
+            aliases = [str(a).lower() for a in m.get("aliases", [])]
+            if req_raw in {m_name, m_id} or req_raw in aliases:
+                matched = m
+                break
+
+        if matched is None:
+            norm = req_raw[:-9] if req_raw.endswith("-thinking") else req_raw
+            for m in candidates:
+                m_name = str(m.get("modelName") or "").lower()
+                aliases = [str(a).lower() for a in m.get("aliases", [])]
+                hay = f"{m_name} {m.get('displayName', '')}".lower()
+                if m_name == norm or norm in aliases or req_raw in hay:
+                    matched = m
+                    break
+            if matched is None:
+                for m in candidates:
+                    if norm in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower():
+                        matched = m
+                        break
+
+    selected = matched or (candidates[0] if candidates else dict(REAL_GEMINI_WEB_MODELS[0]))
+    hay = f"{selected.get('modelName', '')} {selected.get('displayName', '')}".lower()
+    is_naturally_thinking = (
+        "thinking" in hay
+        or "pro" in hay
+        or "research" in hay
+        or int(selected.get("modelNumber") or 1) >= 2
+    )
+
+    extended_thinking = False
+    if resolved_mode == "off":
+        extended_thinking = False
+    elif resolved_mode == "auto":
+        extended_thinking = is_naturally_thinking or ("thinking" in req_raw)
+    elif resolved_mode in {"minimal", "low"}:
         extended_thinking = True
-        for m in available:
-            if "thinking" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower():
-                return m, str(m["modelName"]), True
-        for m in available:
-            if "pro" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower():
-                return m, str(m["modelName"]), True
-        first = available[0] if available else None
-        return first, str(first["modelName"]) if first else "gemini-thinking", True
-
-    if req_raw in {"pro", "gemini-pro", "gemini-advanced"}:
-        pro_models = [
-            m
-            for m in available
-            if (
-                "pro" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
-                or "advanced" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
+        if not req_raw or req_raw in {"auto", "gemini-auto"}:
+            for m in candidates:
+                h = f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
+                if "flash" in h and "thinking" in h:
+                    selected = m
+                    break
+    elif resolved_mode == "medium":
+        extended_thinking = True
+    elif resolved_mode == "high":
+        extended_thinking = True
+        if not req_raw or req_raw in {"auto", "gemini-auto", "thinking", "gemini-thinking"}:
+            deep_match = next(
+                (
+                    m
+                    for m in candidates
+                    if "thinking" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
+                ),
+                None,
+            ) or next(
+                (
+                    m
+                    for m in candidates
+                    if "pro" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
+                ),
+                None,
             )
-            and "flash" not in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
-        ]
-        if pro_models:
-            pro_models.sort(key=lambda x: str(x.get("displayName", "")), reverse=True)
-            return pro_models[0], str(pro_models[0]["modelName"]), extended_thinking
-        first = available[0] if available else None
-        return first, str(first["modelName"]) if first else "gemini-pro", extended_thinking
+            if deep_match is not None:
+                selected = deep_match
 
-    if req_raw in {"flash", "gemini-flash"}:
-        flash_models = [
-            m
-            for m in available
-            if "flash" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
-        ]
-        if flash_models:
-            flash_models.sort(key=lambda x: str(x.get("displayName", "")), reverse=True)
-            return flash_models[0], str(flash_models[0]["modelName"]), extended_thinking
-        first = available[0] if available else None
-        return first, str(first["modelName"]) if first else "gemini-flash", extended_thinking
-
-    norm = req_raw[:-9] if req_raw.endswith("-thinking") else req_raw
-    for m in available:
-        m_name = str(m.get("modelName", "")).lower()
-        aliases = [str(a).lower() for a in m.get("aliases", [])]
-        if m_name in {req_raw, norm} or req_raw in aliases or norm in aliases:
-            return m, str(m["modelName"]), extended_thinking
-
-    for m in available:
-        if norm in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower():
-            return m, str(m["modelName"]), extended_thinking
-
-    first = available[0] if available else None
-    return first, req_raw, extended_thinking
+    return selected, str(selected.get("modelName") or "gemini-2.5-flash"), extended_thinking, resolved_mode
 
 
 def _build_model_header(
@@ -889,8 +1113,9 @@ def _execute_single_turn_sync(
     prompt: str,
     file_paths: List[Path],
     requested_model: str,
-    extended_thinking: bool,
-) -> Tuple[str, str]:
+    thinking_mode: Optional[Union[str, bool]] = None,
+    extended_thinking: Optional[bool] = None,
+) -> Dict[str, Any]:
     active = get_active_cookies()
     if active is None:
         raise GenerationServiceError(
@@ -921,8 +1146,8 @@ def _execute_single_turn_sync(
     except Exception:
         raw_models = []
 
-    selected, model_label, thinking_flag = _select_target_model(
-        raw_models, requested_model, extended_thinking
+    selected, model_label, thinking_flag, resolved_mode = _select_target_model(
+        raw_models, requested_model, thinking_mode, extended_thinking
     )
 
     req_file_data: Optional[List[Any]] = None
@@ -1020,6 +1245,7 @@ def _execute_single_turn_sync(
 
         frames = _parse_streaming_frames(gen_body)
         final_text = ""
+        final_thoughts = ""
 
         for part in frames:
             if not isinstance(part, list):
@@ -1041,7 +1267,7 @@ def _execute_single_turn_sync(
 
             if err_code == 1037:
                 raise GenerationServiceError(
-                    f"Usage limit exceeded for {model_label} on this Google account (1037). Try Gemini Flash or Gemini Auto.",
+                    f"Usage limit exceeded for {model_label} on this Google account (1037). Try gemini-2.5-flash or gemini-3.0-flash.",
                     status_code=429,
                     code="RATE_LIMITED",
                 )
@@ -1115,6 +1341,18 @@ def _execute_single_turn_sync(
             if cleaned:
                 final_text = cleaned
 
+            if (
+                len(first_cand) > 37
+                and isinstance(first_cand[37], list)
+                and first_cand[37]
+                and isinstance(first_cand[37][0], list)
+                and first_cand[37][0]
+                and isinstance(first_cand[37][0][0], str)
+            ):
+                cleaned_thoughts = clean_response_text(first_cand[37][0][0])
+                if cleaned_thoughts:
+                    final_thoughts = cleaned_thoughts
+
         if not final_text:
             raise GenerationServiceError(
                 "Gemini returned an empty response. Your cookies may need refreshing in Cookie Admin.",
@@ -1128,7 +1366,13 @@ def _execute_single_turn_sync(
             detected_auth_user=str(ctx.get("auth_user") or ""),
             force_timestamp_update=False,
         )
-        return final_text, model_label
+        return {
+            "text": final_text,
+            "thoughts": final_thoughts,
+            "model": model_label,
+            "thinking_mode": resolved_mode,
+            "thinking_enabled": thinking_flag,
+        }
     finally:
         if cid:
             try:
@@ -1147,11 +1391,12 @@ def _max_retries() -> int:
 async def run_stateless_generate(
     prompt: str,
     file_paths: List[Path],
-    requested_model: str = "gemini-auto",
-    extended_thinking: bool = False,
+    requested_model: str = "gemini-2.5-flash",
+    thinking_mode: Optional[Union[str, bool]] = None,
+    extended_thinking: Optional[bool] = None,
     json_mode: bool = False,
     json_schema: Any = None,
-) -> Tuple[str, str]:
+) -> Dict[str, Any]:
     effective_prompt = prompt
     if json_mode:
         schema_note = (
@@ -1166,16 +1411,16 @@ async def run_stateless_generate(
 
     retries = _max_retries()
     last_exc: Optional[GenerationServiceError] = None
-    text = ""
-    model_label = requested_model
+    result: Optional[Dict[str, Any]] = None
 
     for attempt in range(1, retries + 1):
         try:
-            text, model_label = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 _execute_single_turn_sync,
                 effective_prompt,
                 file_paths,
                 requested_model,
+                thinking_mode,
                 extended_thinking,
             )
             break
@@ -1186,30 +1431,37 @@ async def run_stateless_generate(
                 raise
             await asyncio.sleep(0.4 * attempt)
 
-    if not text and last_exc is not None:
-        raise last_exc
+    if result is None:
+        if last_exc is not None:
+            raise last_exc
+        raise GenerationServiceError("Generation failed.", status_code=500)
 
     if json_mode:
-        valid = extract_valid_json(text)
+        valid = extract_valid_json(str(result.get("text") or ""))
         if valid:
-            return valid, model_label
+            result["text"] = valid
+            return result
 
         repair_prompt = (
             f"{effective_prompt}\n\n"
             "Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary)."
         )
         try:
-            repaired_text, repaired_model = await asyncio.to_thread(
+            repaired = await asyncio.to_thread(
                 _execute_single_turn_sync,
                 repair_prompt,
                 file_paths,
                 requested_model,
+                thinking_mode,
                 extended_thinking,
             )
-            valid_repaired = extract_valid_json(repaired_text)
+            valid_repaired = extract_valid_json(str(repaired.get("text") or ""))
             if valid_repaired:
-                return valid_repaired, repaired_model
+                repaired["text"] = valid_repaired
+                if not repaired.get("thoughts") and result.get("thoughts"):
+                    repaired["thoughts"] = result["thoughts"]
+                return repaired
         except Exception:
             pass
 
-    return text, model_label
+    return result

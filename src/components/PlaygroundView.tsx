@@ -23,7 +23,22 @@ import type {
   PlaygroundLaunchSpec,
   PresetKey,
   PublicModelInfo,
+  ThinkingMode,
 } from '../types.ts';
+
+const THINKING_MODE_OPTIONS: Array<{
+  id: ThinkingMode;
+  label: string;
+  shortLabel: string;
+  budgetTokens: number;
+}> = [
+  { id: 'off', label: 'Off (Direct / No Thinking)', shortLabel: 'Off', budgetTokens: 0 },
+  { id: 'auto', label: 'Auto (Model Default)', shortLabel: 'Auto', budgetTokens: -1 },
+  { id: 'minimal', label: 'Minimal (1,024 tokens)', shortLabel: 'Minimal', budgetTokens: 1024 },
+  { id: 'low', label: 'Low (4,096 tokens)', shortLabel: 'Low', budgetTokens: 4096 },
+  { id: 'medium', label: 'Medium (8,192 tokens)', shortLabel: 'Medium', budgetTokens: 8192 },
+  { id: 'high', label: 'High / Deep (24,576 tokens)', shortLabel: 'High', budgetTokens: 24576 },
+];
 
 export const DEFAULT_EXTRACTION_PROMPT = `Extract all visible text and structured fields from the provided image(s) into clean JSON.
 
@@ -36,9 +51,11 @@ Rules:
 interface StagedImage {
   id: string;
   blob: Blob;
+  webpBlob: Blob;
   previewUrl: string;
   name: string;
   compressedBytes: number;
+  webpBytes: number;
   base64: string;
 }
 
@@ -53,6 +70,8 @@ interface HttpResponseState {
   isJson: boolean;
   isSse: boolean;
   sseCombinedText?: string;
+  thoughtsText?: string;
+  resolvedThinkingMode?: string;
 }
 
 interface HistoryEntry {
@@ -125,14 +144,24 @@ async function compressForUpload(file: File): Promise<StagedImage> {
       );
     });
 
+    const webpCandidate = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((res) => resolve(res), 'image/webp', JPEG_QUALITY);
+    });
+    const webpBlob =
+      webpCandidate && webpCandidate.size > 0 && webpCandidate.size <= blob.size
+        ? webpCandidate
+        : blob;
+
     const base64 = await blobToBase64(blob);
 
     return {
       id: crypto.randomUUID(),
       blob,
-      previewUrl: URL.createObjectURL(blob),
-      name: file.name || 'image.jpg',
+      webpBlob,
+      previewUrl: URL.createObjectURL(webpBlob),
+      name: file.name || 'image.webp',
       compressedBytes: blob.size,
+      webpBytes: webpBlob.size,
       base64,
     };
   } finally {
@@ -142,6 +171,7 @@ async function compressForUpload(file: File): Promise<StagedImage> {
 
 interface JsonComposerSpec {
   model: string;
+  thinkingMode: ThinkingMode;
   systemPrompt: string;
   userPrompt: string;
   jsonOutput: boolean;
@@ -176,7 +206,7 @@ function getDefaultPromptsForPreset(preset: PresetKey): {
 }
 
 function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): string {
-  const { model, systemPrompt, userPrompt, jsonOutput, stream, images } = spec;
+  const { model, thinkingMode, systemPrompt, userPrompt, jsonOutput, stream, images } = spec;
 
   if (preset === 'openai') {
     const messages: Array<Record<string, unknown>> = [];
@@ -202,6 +232,13 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
       model,
       messages,
     };
+    if (thinkingMode !== 'auto') {
+      if (thinkingMode === 'off') {
+        payload.thinking_mode = 'off';
+      } else {
+        payload.reasoning_effort = thinkingMode;
+      }
+    }
     if (jsonOutput) {
       payload.response_format = { type: 'json_object' };
     }
@@ -212,10 +249,19 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
   if (preset === 'claude') {
     const payload: Record<string, unknown> = {
       model,
-      max_tokens: 1024,
+      max_tokens: 4096,
     };
     if (systemPrompt.trim()) {
       payload.system = systemPrompt;
+    }
+    if (thinkingMode === 'off') {
+      payload.thinking = { type: 'disabled' };
+    } else if (thinkingMode !== 'auto') {
+      const opt = THINKING_MODE_OPTIONS.find((o) => o.id === thinkingMode);
+      payload.thinking = {
+        type: 'enabled',
+        budget_tokens: opt && opt.budgetTokens > 0 ? opt.budgetTokens : 8192,
+      };
     }
     if (images.length > 0) {
       payload.messages = [
@@ -262,10 +308,21 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
         ],
       },
     ];
+    const generationConfig: Record<string, unknown> = {};
     if (jsonOutput) {
-      payload.generationConfig = {
-        responseMimeType: 'application/json',
+      generationConfig.responseMimeType = 'application/json';
+    }
+    if (thinkingMode === 'off') {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    } else if (thinkingMode !== 'auto') {
+      const opt = THINKING_MODE_OPTIONS.find((o) => o.id === thinkingMode);
+      generationConfig.thinkingConfig = {
+        thinkingLevel: thinkingMode.toUpperCase(),
+        thinkingBudget: opt && opt.budgetTokens > 0 ? opt.budgetTokens : 8192,
       };
+    }
+    if (Object.keys(generationConfig).length > 0) {
+      payload.generationConfig = generationConfig;
     }
     return JSON.stringify(payload, null, 2);
   }
@@ -290,6 +347,7 @@ function maskBase64InJsonPreview(rawJson: string): string {
 function buildPresetConfig(
   preset: PresetKey,
   modelId: string,
+  thinkingMode: ThinkingMode,
   apiKey: string,
   images: StagedImage[] = [],
 ): {
@@ -301,13 +359,16 @@ function buildPresetConfig(
 } {
   const keyVal = apiKey.trim() || 'YOUR_APP_PASSWORD';
 
-  if (preset === 'multipart') {
+  if (preset === 'multipart' || preset === 'fast-binary') {
+    const isFast = preset === 'fast-binary';
     return {
       method: 'POST',
-      path: '/api/generate',
+      path: isFast ? '/api/generate/fast' : '/api/generate',
       bodyMode: 'multipart',
       headers: [
-        { id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true },
+        ...(isFast
+          ? []
+          : [{ id: crypto.randomUUID(), key: 'Content-Type', value: 'application/json', enabled: true }]),
         {
           id: crypto.randomUUID(),
           key: 'Authorization',
@@ -332,6 +393,7 @@ function buildPresetConfig(
       ],
       rawBody: buildProtocolJsonString('openai', {
         model: modelId,
+        thinkingMode,
         systemPrompt: defaults.systemPrompt,
         userPrompt: defaults.userPrompt,
         jsonOutput: defaults.jsonOutput,
@@ -353,6 +415,7 @@ function buildPresetConfig(
       ],
       rawBody: buildProtocolJsonString('claude', {
         model: modelId,
+        thinkingMode,
         systemPrompt: defaults.systemPrompt,
         userPrompt: defaults.userPrompt,
         jsonOutput: defaults.jsonOutput,
@@ -373,6 +436,7 @@ function buildPresetConfig(
       ],
       rawBody: buildProtocolJsonString('gemini', {
         model: modelId,
+        thinkingMode,
         systemPrompt: defaults.systemPrompt,
         userPrompt: defaults.userPrompt,
         jsonOutput: defaults.jsonOutput,
@@ -413,8 +477,12 @@ function buildPresetConfig(
   };
 }
 
-function extractSseCombinedText(rawText: string): string | undefined {
+function extractSseCombinedText(rawText: string): {
+  combinedText?: string;
+  thoughtsText?: string;
+} {
   const parts: string[] = [];
+  const thoughts: string[] = [];
   for (const line of rawText.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) continue;
@@ -423,25 +491,93 @@ function extractSseCombinedText(rawText: string): string | undefined {
     try {
       const parsed = JSON.parse(data) as Record<string, unknown>;
       // OpenAI delta
-      const choices = parsed.choices as Array<{ delta?: { content?: string } }> | undefined;
+      const choices = parsed.choices as
+        | Array<{ delta?: { content?: string; reasoning_content?: string } }>
+        | undefined;
+      if (choices?.[0]?.delta?.reasoning_content) {
+        thoughts.push(choices[0].delta.reasoning_content);
+      }
       if (choices?.[0]?.delta?.content) parts.push(choices[0].delta.content);
       // Claude delta
-      const delta = parsed.delta as { type?: string; text?: string } | undefined;
+      const delta = parsed.delta as { type?: string; text?: string; thinking?: string } | undefined;
+      if (delta?.type === 'thinking_delta' && delta.thinking) {
+        thoughts.push(delta.thinking);
+      }
       if (delta?.type === 'text_delta' && delta.text) parts.push(delta.text);
       // Gemini candidate
       const candidates = parsed.candidates as
-        | Array<{ content?: { parts?: Array<{ text?: string }> } }>
+        | Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>
         | undefined;
-      const gText = candidates?.[0]?.content?.parts?.[0]?.text;
-      if (gText) parts.push(gText);
+      const candParts = candidates?.[0]?.content?.parts || [];
+      for (const p of candParts) {
+        if (p?.thought && p.text) {
+          thoughts.push(p.text);
+        } else if (p?.text) {
+          parts.push(p.text);
+        }
+      }
     } catch {
       // Ignore partial frame
     }
   }
-  return parts.length > 0 ? parts.join('') : undefined;
+  return {
+    combinedText: parts.length > 0 ? parts.join('') : undefined,
+    thoughtsText: thoughts.length > 0 ? thoughts.join('') : undefined,
+  };
+}
+
+function extractThoughtsFromJsonObject(parsed: Record<string, unknown>): {
+  thoughtsText?: string;
+  resolvedThinkingMode?: string;
+} {
+  let thoughtsText: string | undefined;
+  let resolvedThinkingMode: string | undefined;
+
+  if (typeof parsed.thinking_mode === 'string' && parsed.thinking_mode.trim()) {
+    resolvedThinkingMode = parsed.thinking_mode.trim();
+  }
+  if (typeof parsed.thoughts === 'string' && parsed.thoughts.trim()) {
+    thoughtsText = parsed.thoughts.trim();
+  }
+
+  // OpenAI choices[0].message.reasoning_content
+  const choices = parsed.choices as
+    | Array<{ message?: { reasoning_content?: string } }>
+    | undefined;
+  if (!thoughtsText && choices?.[0]?.message?.reasoning_content) {
+    thoughtsText = choices[0].message.reasoning_content.trim();
+  }
+
+  // Claude content blocks with type === 'thinking'
+  if (!thoughtsText && Array.isArray(parsed.content)) {
+    const tBlocks = (parsed.content as Array<{ type?: string; thinking?: string }>)
+      .filter((b) => b?.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim())
+      .map((b) => b.thinking!.trim());
+    if (tBlocks.length > 0) {
+      thoughtsText = tBlocks.join('\n\n');
+    }
+  }
+
+  // Gemini candidates[0].content.parts with thought === true
+  if (!thoughtsText && Array.isArray(parsed.candidates)) {
+    const firstCand = (
+      parsed.candidates as Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>
+    )[0];
+    const tParts = (firstCand?.content?.parts || [])
+      .filter((p) => p?.thought && typeof p.text === 'string' && p.text.trim())
+      .map((p) => p.text!.trim());
+    if (tParts.length > 0) {
+      thoughtsText = tParts.join('\n\n');
+    }
+  }
+
+  return { thoughtsText, resolvedThinkingMode };
 }
 
 const PRESET_LABELS: Array<{ id: PresetKey; label: string }> = [
+  { id: 'fast-binary', label: 'Fast Binary (/api/generate/fast)' },
   { id: 'multipart', label: 'Gateway (/api/generate)' },
   { id: 'openai', label: 'OpenAI JSON' },
   { id: 'claude', label: 'Claude JSON' },
@@ -481,14 +617,14 @@ export function PlaygroundView({
   const [path, setPath] = useState('/api/generate');
   const [bodyMode, setBodyMode] = useState<'multipart' | 'json' | 'none'>('multipart');
   const [headers, setHeaders] = useState<HeaderRow[]>(() =>
-    buildPresetConfig('multipart', 'gemini-auto', '').headers,
+    buildPresetConfig('multipart', models[0]?.id || 'gemini-2.5-flash', 'auto', '').headers,
   );
 
   // Gateway (/api/generate) fields — defaults to Base64 JSON (application/json), with optional Multipart toggle
   const [generateWireMode, setGenerateWireMode] = useState<'base64-json' | 'multipart-form'>('base64-json');
   const [base64Format, setBase64Format] = useState<'data-uri' | 'raw'>('data-uri');
-  const [selectedModel, setSelectedModel] = useState('gemini-auto');
-  const [thinking, setThinking] = useState(false);
+  const [selectedModel, setSelectedModel] = useState(() => models[0]?.id || 'gemini-2.5-flash');
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [jsonMode, setJsonMode] = useState(false);
   const [prompt, setPrompt] = useState(DEFAULT_EXTRACTION_PROMPT);
   const [images, setImages] = useState<StagedImage[]>([]);
@@ -509,6 +645,7 @@ export function PlaygroundView({
   const [snippetLang, setSnippetLang] = useState<'curl' | 'python' | 'node'>('curl');
   const [respTab, setRespTab] = useState<'pretty' | 'raw' | 'headers'>('pretty');
   const [wrapLines, setWrapLines] = useState(true);
+  const [showThoughtsTrace, setShowThoughtsTrace] = useState(true);
 
   // Execution & Response state
   const [running, setRunning] = useState(false);
@@ -520,11 +657,23 @@ export function PlaygroundView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonImageInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Keep selectedModel synced if current selection is not in models list
+  useEffect(() => {
+    if (models.length > 0 && !models.some((m) => m.id === selectedModel)) {
+      setSelectedModel(models[0].id);
+    }
+  }, [models, selectedModel]);
+
   const applyPreset = useCallback(
-    (nextPreset: PresetKey, modelOverride?: string) => {
-      const targetModel = modelOverride || selectedModel || 'gemini-auto';
+    (nextPreset: PresetKey, modelOverride?: string, thinkingOverride?: ThinkingMode) => {
+      const fallbackId = models[0]?.id || 'gemini-2.5-flash';
+      const targetModel =
+        modelOverride ||
+        (nextPreset === 'fast-binary' ? 'gemini-2.5-flash' : selectedModel || fallbackId);
+      const targetThinking: ThinkingMode =
+        thinkingOverride || (nextPreset === 'fast-binary' ? 'off' : thinkingMode);
       const defaults = getDefaultPromptsForPreset(nextPreset);
-      const cfg = buildPresetConfig(nextPreset, targetModel, apiKeyInput, images);
+      const cfg = buildPresetConfig(nextPreset, targetModel, targetThinking, apiKeyInput, images);
       setPreset(nextPreset);
       setMethod(cfg.method);
       setPath(cfg.path);
@@ -536,19 +685,31 @@ export function PlaygroundView({
       setJsonOutputMode(defaults.jsonOutput);
       setStreamSse(false);
       setClientError('');
-      if (modelOverride) setSelectedModel(modelOverride);
+      if (nextPreset === 'fast-binary') {
+        setGenerateWireMode('multipart-form');
+        setSelectedModel(modelOverride || 'gemini-2.5-flash');
+        setThinkingMode('off');
+        setJsonMode(true);
+      } else if (nextPreset === 'multipart') {
+        setGenerateWireMode('base64-json');
+        if (modelOverride) setSelectedModel(modelOverride);
+        if (thinkingOverride) setThinkingMode(thinkingOverride);
+      } else {
+        if (modelOverride) setSelectedModel(modelOverride);
+        if (thinkingOverride) setThinkingMode(thinkingOverride);
+      }
       if (cfg.bodyMode === 'none') {
         setReqTab('headers');
       } else {
         setReqTab('body');
       }
     },
-    [apiKeyInput, selectedModel, images],
+    [apiKeyInput, selectedModel, thinkingMode, images, models],
   );
 
   useEffect(() => {
     if (!launchSpec) return;
-    applyPreset(launchSpec.preset, launchSpec.model);
+    applyPreset(launchSpec.preset, launchSpec.model, launchSpec.thinkingMode);
   }, [launchSpec, applyPreset]);
 
   useEffect(() => {
@@ -592,6 +753,7 @@ export function PlaygroundView({
     if (bodyMode !== 'json') return;
     const nextJson = buildProtocolJsonString(preset, {
       model: overrides?.model ?? selectedModel,
+      thinkingMode: overrides?.thinkingMode ?? thinkingMode,
       systemPrompt: overrides?.systemPrompt ?? jsonSystemPrompt,
       userPrompt: overrides?.userPrompt ?? jsonUserPrompt,
       jsonOutput: overrides?.jsonOutput ?? jsonOutputMode,
@@ -774,13 +936,19 @@ export function PlaygroundView({
     }
   }
 
-  const totalBytes = images.reduce((sum, img) => sum + img.compressedBytes, 0);
+  const totalBytes = images.reduce(
+    (sum, img) => sum + (generateWireMode === 'multipart-form' ? img.webpBytes : img.compressedBytes),
+    0,
+  );
+  const totalWebpBytes = images.reduce((sum, img) => sum + img.webpBytes, 0);
+  const totalBase64Chars = images.reduce((sum, img) => sum + img.base64.length, 0);
 
   const generateJsonPayload = useMemo(() => {
     const payload: Record<string, unknown> = {
       prompt: prompt.trim(),
       model: selectedModel,
-      thinking,
+      thinking_mode: thinkingMode,
+      thinking: thinkingMode !== 'off' && thinkingMode !== 'auto',
       json_mode: jsonMode,
     };
     if (images.length > 0) {
@@ -789,7 +957,7 @@ export function PlaygroundView({
       );
     }
     return JSON.stringify(payload, null, 2);
-  }, [prompt, selectedModel, thinking, jsonMode, images, base64Format]);
+  }, [prompt, selectedModel, thinkingMode, jsonMode, images, base64Format]);
 
   async function handleSendRequest() {
     if (running) return;
@@ -848,10 +1016,12 @@ export function PlaygroundView({
           const form = new FormData();
           form.append('prompt', prompt.trim());
           form.append('model', selectedModel);
-          form.append('thinking', thinking ? 'true' : 'false');
+          form.append('thinking_mode', thinkingMode);
+          form.append('thinking', thinkingMode !== 'off' && thinkingMode !== 'auto' ? 'true' : 'false');
           form.append('json_mode', jsonMode ? 'true' : 'false');
           images.forEach((img, idx) => {
-            form.append('files', img.blob, `image_${idx + 1}.jpg`);
+            const isWebp = img.webpBlob.type === 'image/webp';
+            form.append('files', img.webpBlob, `image_${idx + 1}.${isWebp ? 'webp' : 'jpg'}`);
           });
           fetchBody = form;
         }
@@ -884,14 +1054,23 @@ export function PlaygroundView({
       let prettyText = rawText;
       let isJson = false;
       let sseCombinedText: string | undefined;
+      let thoughtsText: string | undefined;
+      let resolvedThinkingMode: string | undefined;
 
       if (isSse) {
-        sseCombinedText = extractSseCombinedText(rawText);
+        const sseExtracted = extractSseCombinedText(rawText);
+        sseCombinedText = sseExtracted.combinedText;
+        thoughtsText = sseExtracted.thoughtsText;
       } else {
         try {
-          const parsed = JSON.parse(rawText);
+          const parsed = JSON.parse(rawText) as Record<string, unknown>;
           prettyText = JSON.stringify(parsed, null, 2);
           isJson = true;
+          if (parsed && typeof parsed === 'object') {
+            const extracted = extractThoughtsFromJsonObject(parsed);
+            thoughtsText = extracted.thoughtsText;
+            resolvedThinkingMode = extracted.resolvedThinkingMode;
+          }
         } catch {
           prettyText = rawText;
         }
@@ -908,6 +1087,8 @@ export function PlaygroundView({
         isJson,
         isSse,
         sseCombinedText,
+        thoughtsText,
+        resolvedThinkingMode,
       });
 
       setHistory((prev) => [
@@ -998,7 +1179,7 @@ export function PlaygroundView({
           `curl -X POST "${targetUrl}"`,
           ...headerLines,
           `  -F "model=${selectedModel}"`,
-          `  -F "thinking=${thinking}"`,
+          `  -F "thinking_mode=${thinkingMode}"`,
           `  -F "json_mode=${jsonMode}"`,
           `  -F "prompt=${prompt.slice(0, 120).replace(/"/g, '\\"')}${prompt.length > 120 ? '...' : ''}"`,
         ];
@@ -1030,9 +1211,9 @@ export function PlaygroundView({
             base64Format === 'data-uri'
               ? `f"data:image/jpeg;base64,{base64.b64encode(open('image.jpg', 'rb').read()).decode('utf-8')}"`
               : `base64.b64encode(open("image.jpg", "rb").read()).decode("utf-8")`;
-          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking": ${thinking ? 'True' : 'False'},\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
         }
-        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking": "${thinking}",\n        "json_mode": "${jsonMode}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": "${jsonMode}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
       }
       return `import requests\n\npayload = ${maskBase64InJsonPreview(rawBody || '{}')}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
     }
@@ -1058,11 +1239,11 @@ export function PlaygroundView({
           hdrObj,
           null,
           2,
-        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking: ${thinking},\n    json_mode: ${jsonMode},\n    prompt: ${JSON.stringify(
+        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking_mode: "${thinkingMode}",\n    json_mode: ${jsonMode},\n    prompt: ${JSON.stringify(
           prompt,
         )},\n    images: [base64Image],\n  }),\n});\nconsole.log(await res.json());`;
       }
-      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking", "${thinking}");\nform.append("json_mode", "${jsonMode}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
+      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking_mode", "${thinkingMode}");\nform.append("json_mode", "${jsonMode}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
     }
     return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${maskBase64InJsonPreview(rawBody || '{}')}),\n});\nconsole.log(res.status, await res.text());`;
   }, [
@@ -1073,7 +1254,7 @@ export function PlaygroundView({
     bodyMode,
     rawBody,
     selectedModel,
-    thinking,
+    thinkingMode,
     jsonMode,
     prompt,
     images.length,
@@ -1120,7 +1301,7 @@ export function PlaygroundView({
 
           <div className="flex items-center justify-between gap-2 text-xs text-slate-500 sm:justify-end dark:text-slate-400">
             <div className="flex items-center gap-2">
-              <span>{liveDiscovered ? 'Live Account Registry' : 'Default Model Aliases'}</span>
+              <span>{liveDiscovered ? 'Live Account Registry' : 'Gemini Web Catalog'}</span>
               <span aria-hidden="true">·</span>
             </div>
             <button
@@ -1237,29 +1418,39 @@ export function PlaygroundView({
                     <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-[#070B12]">
                       <button
                         type="button"
-                        onClick={() => setGenerateWireMode('base64-json')}
+                        onClick={() => {
+                          setGenerateWireMode('multipart-form');
+                          setPath('/api/generate/fast');
+                          setPreset('fast-binary');
+                          setSelectedModel('gemini-2.5-flash');
+                          setThinkingMode('off');
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                          generateWireMode === 'multipart-form'
+                            ? 'bg-white text-emerald-700 shadow-xs dark:bg-[#1A2334] dark:text-emerald-300'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        }`}
+                      >
+                        Fast Binary WebP (Fastest)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGenerateWireMode('base64-json');
+                          setPath('/api/generate');
+                          setPreset('multipart');
+                        }}
                         className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
                           generateWireMode === 'base64-json'
                             ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1A2334] dark:text-white'
                             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                         }`}
                       >
-                        Base64 JSON (Default)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setGenerateWireMode('multipart-form')}
-                        className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
-                          generateWireMode === 'multipart-form'
-                            ? 'bg-white text-slate-900 shadow-xs dark:bg-[#1A2334] dark:text-white'
-                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
-                        }`}
-                      >
-                        Multipart Binary
+                        Base64 JSON
                       </button>
                     </div>
 
-                    {generateWireMode === 'base64-json' && (
+                    {generateWireMode === 'base64-json' ? (
                       <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200/80 bg-slate-100 p-0.5 dark:border-slate-800 dark:bg-[#070B12]">
                         <button
                           type="button"
@@ -1284,40 +1475,77 @@ export function PlaygroundView({
                           Raw Base64
                         </button>
                       </div>
+                    ) : (
+                      <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        Zero Base64 overhead · Direct WebP stream
+                      </span>
                     )}
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="playground-model-mp"
-                      className="mb-1.5 block text-xs font-semibold text-slate-800 dark:text-slate-200"
-                    >
-                      Model Version
-                    </label>
-                    <select
-                      id="playground-model-mp"
-                      value={selectedModel}
-                      onChange={(e) => handleModelChange(e.target.value)}
-                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700/90 dark:bg-[#070B12] dark:text-slate-100"
-                    >
-                      {models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.id} — {m.displayName}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="playground-model-mp"
+                        className="mb-1.5 block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        Real Gemini Web Model
+                      </label>
+                      <select
+                        id="playground-model-mp"
+                        value={selectedModel}
+                        onChange={(e) => handleModelChange(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700/90 dark:bg-[#070B12] dark:text-slate-100"
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.id} — {m.displayName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="playground-thinking-mp"
+                        className="mb-1.5 block text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        Thinking Mode (Upstream Trace)
+                      </label>
+                      <select
+                        id="playground-thinking-mp"
+                        value={thinkingMode}
+                        onChange={(e) => setThinkingMode(e.target.value as ThinkingMode)}
+                        className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700/90 dark:bg-[#070B12] dark:text-slate-100"
+                      >
+                        {THINKING_MODE_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.id} — {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-700 dark:text-slate-300">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5">
-                      <input
-                        type="checkbox"
-                        checked={thinking}
-                        onChange={(e) => setThinking(e.target.checked)}
-                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
-                      />
-                      <span>Extended Thinking</span>
-                    </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-slate-700 dark:text-slate-300">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <span className="mr-1 font-medium text-slate-500 dark:text-slate-400">
+                        Quick Thinking:
+                      </span>
+                      {THINKING_MODE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setThinkingMode(opt.id)}
+                          className={`rounded px-2 py-0.5 font-mono text-[11px] font-semibold transition-colors ${
+                            thinkingMode === opt.id
+                              ? 'bg-emerald-700 text-white dark:bg-emerald-600'
+                              : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-300'
+                          }`}
+                        >
+                          {opt.shortLabel}
+                        </button>
+                      ))}
+                    </div>
                     <label className="inline-flex cursor-pointer items-center gap-1.5">
                       <input
                         type="checkbox"
@@ -1440,7 +1668,7 @@ export function PlaygroundView({
                   )}
                 </div>
 
-                {generateWireMode === 'base64-json' && (
+                {generateWireMode === 'base64-json' ? (
                   <div className="space-y-1.5 pt-1">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="font-mono font-semibold text-slate-600 dark:text-slate-400">
@@ -1466,6 +1694,28 @@ export function PlaygroundView({
                       maxHeightClass="max-h-[190px]"
                       ariaLabel="Synchronized /api/generate Base64 JSON payload preview"
                     />
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                      <span className="font-semibold">
+                        POST /api/generate/fast · Direct Binary Stream
+                      </span>
+                      {images.length > 0 && totalBase64Chars > 0 && (
+                        <span className="tabular-nums">
+                          WebP Binary: {Math.round(totalWebpBytes / 1024)} KB vs Base64 JSON:{' '}
+                          {Math.round(totalBase64Chars / 1024)} KB (
+                          {Math.max(
+                            1,
+                            Math.round((1 - totalWebpBytes / totalBase64Chars) * 100),
+                          )}
+                          % smaller)
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] text-emerald-900/90 dark:text-emerald-300/90">
+                      Streams compressed WebP binary bytes directly via <code className="font-mono">multipart/form-data</code> (or raw <code className="font-mono">Content-Type: image/webp</code> body) using <code className="font-mono">gemini-flash</code> with thinking disabled for the lowest possible latency.
+                    </p>
                   </div>
                 )}
               </div>
@@ -1509,6 +1759,23 @@ export function PlaygroundView({
                       {models.map((m) => (
                         <option key={m.id} value={m.id}>
                           {m.id}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      aria-label="Thinking Mode"
+                      value={thinkingMode}
+                      onChange={(e) => {
+                        const nextMode = e.target.value as ThinkingMode;
+                        setThinkingMode(nextMode);
+                        syncJsonBodyFromVisual({ thinkingMode: nextMode });
+                      }}
+                      className="max-w-[175px] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-emerald-500 dark:border-slate-700 dark:bg-[#070B12] dark:text-slate-100"
+                    >
+                      {THINKING_MODE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          Thinking: {opt.shortLabel}
                         </option>
                       ))}
                     </select>
@@ -2056,8 +2323,8 @@ export function PlaygroundView({
               <div className="flex h-full min-h-[340px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/50 p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-[#070B12]/60 dark:text-slate-400">
                 <p className="max-w-sm leading-relaxed">
                   Select a protocol preset above (<strong>Multipart</strong>, <strong>OpenAI</strong>,{' '}
-                  <strong>Claude</strong>, or <strong>Gemini Native</strong>), inspect headers or body, and click{' '}
-                  <strong>Send Request</strong>.
+                  <strong>Claude</strong>, or <strong>Gemini Native</strong>), choose a real model and{' '}
+                  <strong>Thinking Mode</strong>, and click <strong>Send Request</strong>.
                 </p>
               </div>
             ) : respTab === 'headers' ? (
@@ -2089,6 +2356,32 @@ export function PlaygroundView({
               />
             ) : (
               <div className="space-y-3">
+                {response.thoughtsText && (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-3.5 dark:border-indigo-900/60 dark:bg-indigo-950/30">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-indigo-900 dark:text-indigo-200">
+                        <span>Upstream Reasoning Trace (thoughts)</span>
+                        {response.resolvedThinkingMode && (
+                          <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300">
+                            · mode={response.resolvedThinkingMode}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setShowThoughtsTrace((v) => !v)}
+                        className="font-mono text-[11px] font-semibold text-indigo-700 hover:underline dark:text-indigo-300"
+                      >
+                        {showThoughtsTrace ? 'Collapse Trace' : 'Expand Trace'}
+                      </button>
+                    </div>
+                    {showThoughtsTrace && (
+                      <pre className="mt-2 max-h-[220px] overflow-y-auto whitespace-pre-wrap border-t border-indigo-200/70 pt-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-indigo-900/60 dark:text-slate-200">
+                        {response.thoughtsText}
+                      </pre>
+                    )}
+                  </div>
+                )}
                 {response.isSse && response.sseCombinedText && (
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3.5 dark:border-emerald-900/60 dark:bg-emerald-950/30">
                     <div className="mb-1.5 text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">

@@ -37,9 +37,11 @@ try:
     )
     from api.cookie_store import clear_cookies, get_cookie_status, save_cookies
     from api.gemini_service import (
+        THINKING_MODES_CATALOG,
         GenerationServiceError,
         _build_public_models_from_client,
         discover_models,
+        normalize_thinking_mode,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
@@ -57,9 +59,11 @@ except ImportError:
     )
     from cookie_store import clear_cookies, get_cookie_status, save_cookies  # type: ignore[no-redef]
     from gemini_service import (  # type: ignore[no-redef]
+        THINKING_MODES_CATALOG,
         GenerationServiceError,
         _build_public_models_from_client,
         discover_models,
+        normalize_thinking_mode,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
@@ -100,11 +104,12 @@ class CookieUpdateRequest(BaseModel):
 
 
 class ChatCompletionRequest(BaseModel):
-    model: str = "gemini-auto"
+    model: str = "gemini-2.5-flash"
     messages: List[Dict[str, Any]]
     stream: bool = False
     response_format: Optional[Dict[str, Any]] = None
     reasoning_effort: Optional[str] = None
+    thinking_mode: Optional[str] = None
 
 
 def _estimate_tokens(text: str) -> int:
@@ -283,14 +288,17 @@ async def list_api_models():
             "models": models,
             "liveDiscovered": live,
             "accountSlot": account_slot,
-            "defaultModel": "gemini-auto",
+            "defaultModel": models[0]["id"] if models else "gemini-2.5-flash",
+            "thinkingModes": THINKING_MODES_CATALOG,
         }
     except GenerationServiceError:
+        fallback_models = _build_public_models_from_client(None)
         return {
-            "models": _build_public_models_from_client(None),
+            "models": fallback_models,
             "liveDiscovered": False,
             "accountSlot": account_slot,
-            "defaultModel": "gemini-auto",
+            "defaultModel": fallback_models[0]["id"] if fallback_models else "gemini-2.5-flash",
+            "thinkingModes": THINKING_MODES_CATALOG,
         }
 
 
@@ -409,19 +417,67 @@ def _as_bool(val: Any) -> bool:
     return str(val or "").strip().lower() in {"1", "true", "yes"}
 
 
-@app.post("/api/generate")
-async def generate(
-    request: Request,
-    _: None = Depends(require_api_or_admin_auth),
-):
+async def _handle_generate_request(request: Request, fast_mode: bool = False):
+    started_at = time.time()
     content_type_hdr = (request.headers.get("content-type") or "").lower()
     temp_dir = Path(tempfile.gettempdir()) / f"gemini_gw_{uuid.uuid4().hex}"
     temp_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
     total_bytes = 0
+    default_model = "gemini-2.5-flash"
 
     try:
-        if "application/json" in content_type_hdr:
+        if content_type_hdr.startswith("image/") or "application/octet-stream" in content_type_hdr:
+            # Direct raw binary image body (zero multipart or base64 framing overhead)
+            raw_bytes = await request.body()
+            if not raw_bytes:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Raw binary image request body is empty.",
+                )
+            if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="Image payload exceeds 4 MB limit.",
+                )
+            mime = _detect_mime_from_bytes(raw_bytes, content_type_hdr)
+            if mime not in ALLOWED_MIME_TYPES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Unsupported image type ({mime}). Allowed: JPEG, PNG, WEBP.",
+                )
+            target_path = temp_dir / f"raw_img_1{MIME_TO_EXT[mime]}"
+            target_path.write_bytes(raw_bytes)
+            saved_paths.append(target_path)
+            total_bytes = len(raw_bytes)
+
+            clean_prompt = str(
+                request.query_params.get("prompt")
+                or request.headers.get("x-prompt")
+                or "Extract all visible text and structured fields into clean JSON."
+            ).strip()
+            req_model = (
+                str(
+                    request.query_params.get("model")
+                    or request.headers.get("x-model")
+                    or default_model
+                ).strip()
+                or default_model
+            )
+            raw_thinking_mode = (
+                request.query_params.get("thinking_mode")
+                or request.headers.get("x-thinking-mode")
+            )
+            raw_thinking = request.query_params.get("thinking") or request.headers.get("x-thinking")
+            use_thinking = _as_bool(raw_thinking) if raw_thinking is not None else False
+            resolved_req_thinking_mode = normalize_thinking_mode(
+                raw_thinking_mode if raw_thinking_mode is not None else ("off" if fast_mode and not use_thinking else None),
+                use_thinking,
+            )
+            raw_json_mode = request.query_params.get("json_mode") or request.headers.get("x-json-mode")
+            use_json = _as_bool(raw_json_mode) if raw_json_mode is not None else fast_mode
+            json_schema = None
+        elif "application/json" in content_type_hdr:
             try:
                 body = await request.json()
             except Exception as exc:
@@ -442,9 +498,18 @@ async def generate(
                     detail="Field 'prompt' cannot be empty.",
                 )
 
-            req_model = str(body.get("model") or "gemini-auto").strip() or "gemini-auto"
-            use_thinking = _as_bool(body.get("thinking"))
-            use_json = _as_bool(body.get("json_mode"))
+            req_model = str(body.get("model") or default_model).strip() or default_model
+            raw_thinking_mode = body.get("thinking_mode") or body.get("thinkingMode")
+            use_thinking = _as_bool(body.get("thinking")) if body.get("thinking") is not None else False
+            resolved_req_thinking_mode = normalize_thinking_mode(
+                raw_thinking_mode if raw_thinking_mode is not None else ("off" if fast_mode and not use_thinking else None),
+                use_thinking,
+            )
+            use_json = (
+                _as_bool(body.get("json_mode"))
+                if body.get("json_mode") is not None
+                else fast_mode
+            )
             json_schema = body.get("json_schema")
 
             raw_images = (
@@ -454,7 +519,7 @@ async def generate(
                 if body.get("files") is not None
                 else body.get("images_base64")
             )
-            image_items: list[Any] = []
+            image_items: List[Any] = []
             if isinstance(raw_images, list):
                 image_items = raw_images
             elif isinstance(raw_images, (str, dict)) and raw_images:
@@ -473,16 +538,34 @@ async def generate(
                 saved_paths.append(staged_path)
         else:
             form = await request.form()
-            clean_prompt = str(form.get("prompt") or "").strip()
+            clean_prompt = str(
+                form.get("prompt")
+                or request.query_params.get("prompt")
+                or request.headers.get("x-prompt")
+                or ""
+            ).strip()
             if not clean_prompt:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Field 'prompt' cannot be empty.",
                 )
 
-            req_model = str(form.get("model") or "gemini-auto").strip() or "gemini-auto"
-            use_thinking = _as_bool(form.get("thinking"))
-            use_json = _as_bool(form.get("json_mode"))
+            req_model = str(form.get("model") or default_model).strip() or default_model
+            raw_thinking_mode = (
+                form.get("thinking_mode")
+                or request.query_params.get("thinking_mode")
+                or request.headers.get("x-thinking-mode")
+            )
+            use_thinking = _as_bool(form.get("thinking")) if form.get("thinking") is not None else False
+            resolved_req_thinking_mode = normalize_thinking_mode(
+                raw_thinking_mode if raw_thinking_mode is not None else ("off" if fast_mode and not use_thinking else None),
+                use_thinking,
+            )
+            use_json = (
+                _as_bool(form.get("json_mode"))
+                if form.get("json_mode") is not None
+                else fast_mode
+            )
             json_schema = None
 
             raw_items = [
@@ -498,14 +581,6 @@ async def generate(
                     if not getattr(upload, "filename", None) and not getattr(upload, "content_type", None):
                         continue
                     img_idx += 1
-                    ctype = (getattr(upload, "content_type", "") or "").lower()
-                    if ctype == "image/jpg":
-                        ctype = "image/jpeg"
-                    if ctype not in ALLOWED_MIME_TYPES:
-                        raise HTTPException(
-                            status_code=status.HTTP_400_BAD_REQUEST,
-                            detail=f"Unsupported file type for file #{img_idx}: {ctype or 'unknown'}. Allowed: JPEG, PNG, WEBP.",
-                        )
                     raw_bytes = await upload.read()
                     if not raw_bytes:
                         continue
@@ -513,6 +588,14 @@ async def generate(
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                             detail=f"Image #{img_idx} exceeds {MAX_SINGLE_FILE_BYTES // 1_000_000} MB limit.",
+                        )
+                    ctype = _detect_mime_from_bytes(
+                        raw_bytes, (getattr(upload, "content_type", "") or "").lower()
+                    )
+                    if ctype not in ALLOWED_MIME_TYPES:
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Unsupported file type for file #{img_idx}: {ctype or 'unknown'}. Allowed: JPEG, PNG, WEBP.",
                         )
                     total_bytes += len(raw_bytes)
                     if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
@@ -535,19 +618,33 @@ async def generate(
                         )
                     saved_paths.append(staged_path)
 
-        text, active_model = await run_stateless_generate(
+        gen_res = await run_stateless_generate(
             prompt=clean_prompt,
             file_paths=saved_paths,
             requested_model=req_model,
             extended_thinking=use_thinking,
+            thinking_mode=resolved_req_thinking_mode,
             json_mode=use_json,
             json_schema=json_schema,
         )
+        text = str(gen_res.get("text") or "")
+        thoughts = str(gen_res.get("thoughts") or "")
+        active_model = str(gen_res.get("model") or req_model)
+        active_thinking_mode = str(gen_res.get("thinking_mode") or resolved_req_thinking_mode)
+        thinking_enabled = bool(gen_res.get("thinking_enabled"))
 
+        duration_ms = max(1, int(round((time.time() - started_at) * 1000)))
         return JSONResponse(
             content={
                 "success": True,
+                "mode": "fast_binary" if fast_mode else "standard",
                 "model": active_model,
+                "thinking_mode": active_thinking_mode,
+                "thinking_enabled": thinking_enabled,
+                "thoughts": thoughts,
+                "images_processed": len(saved_paths),
+                "payload_bytes": total_bytes,
+                "duration_ms": duration_ms,
                 "text": text,
             }
         )
@@ -556,6 +653,22 @@ async def generate(
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+@app.post("/api/generate")
+async def generate(
+    request: Request,
+    _: None = Depends(require_api_or_admin_auth),
+):
+    return await _handle_generate_request(request, fast_mode=False)
+
+
+@app.post("/api/generate/fast")
+async def generate_fast(
+    request: Request,
+    _: None = Depends(require_api_or_admin_auth),
+):
+    return await _handle_generate_request(request, fast_mode=True)
 
 
 @app.post("/v1/chat/completions")
@@ -614,31 +727,45 @@ async def openai_chat_completions(
         resp_fmt = body.response_format or {}
         use_json = resp_fmt.get("type") in {"json_object", "json_schema"}
         json_schema = (resp_fmt.get("json_schema") or {}).get("schema") if use_json else None
-        use_thinking = body.reasoning_effort == "high" or "thinking" in body.model.lower()
 
-        text, active_model = await run_stateless_generate(
+        raw_effort = body.thinking_mode or body.reasoning_effort
+        resolved_thinking_mode = normalize_thinking_mode(
+            raw_effort,
+            "thinking" in body.model.lower(),
+        )
+        use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in body.model.lower()
+
+        gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
             requested_model=body.model,
             extended_thinking=use_thinking,
+            thinking_mode=resolved_thinking_mode,
             json_mode=use_json,
             json_schema=json_schema,
         )
+        text = str(gen_res.get("text") or "")
+        thoughts = str(gen_res.get("thoughts") or "")
+        active_model = str(gen_res.get("model") or body.model)
 
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
         prompt_tokens = _estimate_tokens(full_prompt)
-        completion_tokens = _estimate_tokens(text)
+        reasoning_tokens = _estimate_tokens(thoughts) if thoughts else 0
+        completion_tokens = _estimate_tokens(text) + reasoning_tokens
 
         if body.stream:
             async def event_stream():
+                delta_payload: Dict[str, Any] = {"role": "assistant", "content": text}
+                if thoughts:
+                    delta_payload["reasoning_content"] = thoughts
                 c1 = {
                     "id": completion_id,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": active_model,
                     "choices": [
-                        {"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": None}
+                        {"index": 0, "delta": delta_payload, "finish_reason": None}
                     ],
                 }
                 c2 = {
@@ -659,6 +786,10 @@ async def openai_chat_completions(
 
             return StreamingResponse(event_stream(), media_type="text/event-stream")
 
+        message_obj: Dict[str, Any] = {"role": "assistant", "content": text}
+        if thoughts:
+            message_obj["reasoning_content"] = thoughts
+
         return JSONResponse(
             content={
                 "id": completion_id,
@@ -668,7 +799,7 @@ async def openai_chat_completions(
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": text},
+                        "message": message_obj,
                         "finish_reason": "stop",
                     }
                 ],
@@ -772,8 +903,8 @@ async def list_claude_models(_: None = Depends(require_api_or_admin_auth)):
             for m in models
         ],
         "has_more": False,
-        "first_id": models[0]["id"] if models else "gemini-auto",
-        "last_id": models[-1]["id"] if models else "gemini-auto",
+        "first_id": models[0]["id"] if models else "gemini-2.5-flash",
+        "last_id": models[-1]["id"] if models else "gemini-2.5-flash",
     }
 
 
@@ -785,6 +916,30 @@ async def claude_count_tokens(
     body = await request.json()
     full_prompt, _ = _extract_claude_prompt_and_images(body if isinstance(body, dict) else {}, None)
     return {"input_tokens": _estimate_tokens(full_prompt)}
+
+
+def _resolve_claude_thinking_mode(body: Dict[str, Any], req_model: str) -> str:
+    explicit = body.get("thinking_mode") or body.get("thinkingMode")
+    if explicit:
+        return normalize_thinking_mode(str(explicit), "thinking" in req_model.lower())
+    thinking_obj = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
+    t_type = str(thinking_obj.get("type") or "").strip().lower()
+    if t_type in {"disabled", "off", "none"}:
+        return "off"
+    if t_type in {"enabled", "adaptive"}:
+        budget = thinking_obj.get("budget_tokens")
+        if isinstance(budget, (int, float)):
+            if budget <= 0:
+                return "off"
+            if budget <= 1024:
+                return "minimal"
+            if budget <= 4096:
+                return "low"
+            if budget <= 16384:
+                return "medium"
+            return "high"
+        return "high"
+    return "high" if "thinking" in req_model.lower() else "auto"
 
 
 @app.post("/v1/messages")
@@ -816,21 +971,24 @@ async def claude_messages(
                 content={"type": "error", "error": {"type": "invalid_request_error", "message": "Total image payload exceeds 4.5 MB limit."}},
             )
 
-        req_model = str(body.get("model") or "gemini-auto").strip()
-        thinking_obj = body.get("thinking") if isinstance(body.get("thinking"), dict) else {}
-        thinking_type = str(thinking_obj.get("type") or "").lower()
-        use_thinking = thinking_type in {"enabled", "adaptive"} or "thinking" in req_model.lower()
+        req_model = str(body.get("model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        resolved_thinking_mode = _resolve_claude_thinking_mode(body, req_model)
+        use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in req_model.lower()
 
-        text, active_model = await run_stateless_generate(
+        gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
             requested_model=req_model,
             extended_thinking=use_thinking,
+            thinking_mode=resolved_thinking_mode,
         )
+        text = str(gen_res.get("text") or "")
+        thoughts = str(gen_res.get("thoughts") or "")
+        active_model = str(gen_res.get("model") or req_model)
 
         msg_id = f"msg_{uuid.uuid4().hex[:24]}"
         in_tok = _estimate_tokens(full_prompt)
-        out_tok = _estimate_tokens(text)
+        out_tok = _estimate_tokens(text) + (_estimate_tokens(thoughts) if thoughts else 0)
 
         if body.get("stream"):
             async def claude_stream():
@@ -853,13 +1011,24 @@ async def claude_messages(
                         },
                     },
                 )
-                yield fmt("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-                yield fmt("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
-                yield fmt("content_block_stop", {"type": "content_block_stop", "index": 0})
+                block_idx = 0
+                if thoughts:
+                    yield fmt("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}})
+                    yield fmt("content_block_delta", {"type": "content_block_delta", "index": block_idx, "delta": {"type": "thinking_delta", "thinking": thoughts}})
+                    yield fmt("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                    block_idx += 1
+                yield fmt("content_block_start", {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}})
+                yield fmt("content_block_delta", {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": text}})
+                yield fmt("content_block_stop", {"type": "content_block_stop", "index": block_idx})
                 yield fmt("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": out_tok}})
                 yield fmt("message_stop", {"type": "message_stop"})
 
             return StreamingResponse(claude_stream(), media_type="text/event-stream")
+
+        content_blocks: List[Dict[str, Any]] = []
+        if thoughts:
+            content_blocks.append({"type": "thinking", "thinking": thoughts})
+        content_blocks.append({"type": "text", "text": text})
 
         return JSONResponse(
             content={
@@ -867,7 +1036,7 @@ async def claude_messages(
                 "type": "message",
                 "role": "assistant",
                 "model": active_model,
-                "content": [{"type": "text", "text": text}],
+                "content": content_blocks,
                 "stop_reason": "end_turn",
                 "stop_sequence": None,
                 "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
@@ -926,6 +1095,27 @@ async def get_gemini_native_model(
     }
 
 
+def _resolve_gemini_thinking_mode(gen_cfg: Dict[str, Any], req_model: str) -> str:
+    t_cfg = gen_cfg.get("thinkingConfig") or gen_cfg.get("thinking_config")
+    if isinstance(t_cfg, dict):
+        level = str(t_cfg.get("thinkingLevel") or t_cfg.get("thinking_level") or t_cfg.get("thinkingMode") or "").strip().lower()
+        if level:
+            return normalize_thinking_mode(level, "thinking" in req_model.lower())
+        budget = t_cfg.get("thinkingBudget") if t_cfg.get("thinkingBudget") is not None else t_cfg.get("thinking_budget")
+        if isinstance(budget, (int, float)):
+            if budget <= 0:
+                return "off"
+            if budget <= 1024:
+                return "minimal"
+            if budget <= 4096:
+                return "low"
+            if budget <= 16384:
+                return "medium"
+            return "high"
+        return "high"
+    return "high" if "thinking" in req_model.lower() else "auto"
+
+
 @app.post("/v1beta/models/{model_action:path}")
 @app.post("/gemini/v1beta/models/{model_action:path}")
 async def gemini_native_generate(
@@ -939,7 +1129,7 @@ async def gemini_native_generate(
             detail="Invalid Gemini endpoint. Use /v1beta/models/{model}:generateContent or :streamGenerateContent.",
         )
     req_model, action = model_action.rsplit(":", 1)
-    req_model = req_model.strip() or "gemini-auto"
+    req_model = req_model.strip() or "gemini-2.5-flash"
     action = action.strip()
     if action not in {"generateContent", "streamGenerateContent"}:
         raise HTTPException(status_code=404, detail=f"Unsupported action :{action}.")
@@ -1005,32 +1195,47 @@ async def gemini_native_generate(
         resp_mime = str(gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or "").lower()
         use_json = resp_mime == "application/json"
         json_schema = gen_cfg.get("responseSchema") or gen_cfg.get("response_schema")
-        use_thinking = bool(gen_cfg.get("thinkingConfig")) or "thinking" in req_model.lower()
+        resolved_thinking_mode = _resolve_gemini_thinking_mode(gen_cfg, req_model)
+        use_thinking = resolved_thinking_mode not in {"off", "auto"} or "thinking" in req_model.lower()
 
-        text, active_model = await run_stateless_generate(
+        gen_res = await run_stateless_generate(
             prompt=full_prompt,
             file_paths=saved_paths,
             requested_model=req_model,
             extended_thinking=use_thinking,
+            thinking_mode=resolved_thinking_mode,
             json_mode=use_json,
             json_schema=json_schema,
         )
+        text = str(gen_res.get("text") or "")
+        thoughts = str(gen_res.get("thoughts") or "")
+        active_model = str(gen_res.get("model") or req_model)
 
         in_tok = _estimate_tokens(full_prompt)
+        thought_tok = _estimate_tokens(thoughts) if thoughts else 0
         out_tok = _estimate_tokens(text)
+        parts_list: List[Dict[str, Any]] = []
+        if thoughts:
+            parts_list.append({"text": thoughts, "thought": True})
+        parts_list.append({"text": text})
+
+        usage_meta: Dict[str, Any] = {
+            "promptTokenCount": in_tok,
+            "candidatesTokenCount": out_tok,
+            "totalTokenCount": in_tok + out_tok + thought_tok,
+        }
+        if thought_tok:
+            usage_meta["thoughtsTokenCount"] = thought_tok
+
         payload = {
             "candidates": [
                 {
-                    "content": {"role": "model", "parts": [{"text": text}]},
+                    "content": {"role": "model", "parts": parts_list},
                     "finishReason": "STOP",
                     "index": 0,
                 }
             ],
-            "usageMetadata": {
-                "promptTokenCount": in_tok,
-                "candidatesTokenCount": out_tok,
-                "totalTokenCount": in_tok + out_tok,
-            },
+            "usageMetadata": usage_meta,
             "modelVersion": active_model,
         }
 
