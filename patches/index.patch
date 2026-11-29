@@ -1,0 +1,26 @@
+diff --git a/api/index.py b/api/index.py
+index 2f010f9..2b28ace 100644
+--- a/api/index.py
++++ b/api/index.py
+@@ -87,6 +87,11 @@ except ImportError:
+         run_stateless_generate,
+     )
+ 
++try:
++    from api.identity_routes import register_identity_routes
++except ImportError:  # type: ignore[no-redef]
++    from identity_routes import register_identity_routes  # type: ignore[no-redef]
++
+ load_dotenv()
+ 
+ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+@@ -122,6 +127,9 @@ app.add_middleware(
+     ],
+ )
+ 
++# NID/BRN identity check (no-auth endpoints, usage-counted OCR).
++register_identity_routes(app)
++
+ 
+ class LoginRequest(BaseModel):
+     password: str
