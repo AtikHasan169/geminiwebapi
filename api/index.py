@@ -87,6 +87,11 @@ except ImportError:
         run_stateless_generate,
     )
 
+try:
+    from api.identity_routes import register_identity_routes
+except ImportError:  # type: ignore[no-redef]
+    from identity_routes import register_identity_routes  # type: ignore[no-redef]
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -121,6 +126,9 @@ app.add_middleware(
         "X-RateLimit-Model-Remaining-RPM",
     ],
 )
+
+# NID/BRN identity check (no-auth endpoints, usage-counted OCR).
+register_identity_routes(app)
 
 
 class LoginRequest(BaseModel):
