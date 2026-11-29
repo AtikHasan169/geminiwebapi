@@ -8,9 +8,15 @@ FastAPI app running on Vercel serverless:
     or everify.bdris.gov.bd directly (neither sends CORS headers), so
     these endpoints proxy the two government-site workflows:
       NID:  GET /nid-pub/claim-account (CSRF) -> GET captcha image ->
-            OCR the captcha -> POST /nid-pub/claim-account/validate
+            OCR the captcha (separate /guess call) ->
+            POST /nid-pub/claim-account/validate
       BRN:  GET / (tokens + captcha GIF) -> OCR + solve the maths
-            captcha server-side -> POST /UBRNVerification/Search
+            captcha server-side (separate /guess call) ->
+            POST /UBRNVerification/Search
+    Start returns the session + captcha image at once, WITHOUT
+    waiting for OCR (v4.9.116), so the panel can show the captcha
+    immediately and let the user type while the AI reads; the image
+    rides inside the signed session blob, and /guess OCRs it.
   * OCR goes through this project's own run_stateless_generate
     (gemini-2.5-flash, json_mode), so no external OCR token is needed.
   * Sessions are STATELESS: start returns an opaque HMAC-signed blob
@@ -27,7 +33,7 @@ FastAPI app running on Vercel serverless:
     Each OCR call is counted through the existing usage system
     (check_and_reserve_usage / record_completed_usage, model
     gemini-2.5-flash) so the project's quotas bound abuse. If the
-    quota is exhausted the OCR guess is skipped (ocr_ok false) but
+    quota is exhausted the /guess call returns ocr_ok false, but
     start still returns the captcha image, so the user can type it
     by hand.
 
@@ -432,16 +438,18 @@ async def nid_start() -> Tuple[int, Dict[str, Any]]:
             },
         )
 
-    # OCR failure must not fail start: guess "" + ocr_ok false, and
-    # ocr_error says why so the panel can say so instead of a bare
-    # "captcha unreadable".
-    guess, ocr_err = await _ocr_captcha(image, "image/png", label="nid")
+    # (v4.9.116) Start returns the session + image at once — the OCR
+    # read is a separate /guess call, so the panel can show the
+    # captcha immediately and let the user type while the AI reads.
+    # The image rides inside the signed blob so /guess can OCR it.
     blob = _sign_session(
         {
             "kind": "nid",
             "exp": time.time() + SESSION_TTL,
             "csrf": csrf,
             "cookies": _cookies_to_list(jar),
+            "image_b64": base64.b64encode(image).decode(),
+            "mime": "image/png",
         }
     )
     if blob is None:
@@ -455,6 +463,42 @@ async def nid_start() -> Tuple[int, Dict[str, Any]]:
             "ok": True,
             "session_id": blob,
             "captcha_image": "data:image/png;base64," + base64.b64encode(image).decode(),
+        },
+    )
+
+
+async def nid_guess(body: Any) -> Tuple[int, Dict[str, Any]]:
+    """OCR the captcha for a signed session blob.
+
+    Does NOT consume the session (validate does that — a blob is
+    replayable inside its window, and the NID site itself rejects
+    a reused captcha). OCR failure must not fail the call: guess ""
+    + ocr_ok false, and ocr_error says why (no_token / timeout /
+    failed) so the panel can say so instead of a bare "captcha
+    unreadable". A blob without an embedded image (from before
+    v4.9.116) is a bad session.
+    """
+    req, err = _check_validate_body(body, ())
+    if err is not None:
+        return err
+    sess = _verify_session(req.get("session_id"), "nid")
+    if sess is None or not sess.get("image_b64"):
+        return (
+            400,
+            {"ok": False, "error": "session expired", "code": "bad_session"},
+        )
+    try:
+        image = base64.b64decode(sess["image_b64"])
+    except Exception:
+        return (
+            400,
+            {"ok": False, "error": "session expired", "code": "bad_session"},
+        )
+    guess, ocr_err = await _ocr_captcha(image, sess.get("mime") or "image/png", label="nid")
+    return (
+        200,
+        {
+            "ok": True,
             "captcha_guess": guess,
             "ocr_ok": bool(guess),
             "ocr_error": ocr_err,
@@ -819,13 +863,10 @@ async def brn_start() -> Tuple[int, Dict[str, Any]]:
             },
         )
 
-    # OCR failure must not fail start: guess "" + ocr_ok false. The
-    # captcha is a maths problem, so the guess sent back is the SOLVED
-    # answer (e.g. "55"), with the raw question kept as captcha_question.
+    # (v4.9.116) Start returns the session + image at once — the OCR
+    # read is a separate /guess call (see nid_start). The image +
+    # mime ride inside the signed blob so /guess can OCR it.
     mime = _image_mime(image)
-    raw, ocr_err = await _ocr_captcha(image, mime, label="brn")
-    solved = _solve_math_captcha(raw)
-    guess = solved if solved else raw
     blob = _sign_session(
         {
             "kind": "brn",
@@ -833,6 +874,8 @@ async def brn_start() -> Tuple[int, Dict[str, Any]]:
             "token": token,
             "captcha_de": captcha_de,
             "cookies": _cookies_to_list(jar),
+            "image_b64": base64.b64encode(image).decode(),
+            "mime": mime,
         }
     )
     if blob is None:
@@ -847,9 +890,45 @@ async def brn_start() -> Tuple[int, Dict[str, Any]]:
             "session_id": blob,
             "captcha_image": "data:%s;base64,%s"
             % (mime, base64.b64encode(image).decode()),
-            "captcha_guess": guess,
+        },
+    )
+
+
+async def brn_guess(body: Any) -> Tuple[int, Dict[str, Any]]:
+    """OCR the BDRIS maths captcha for a signed session blob.
+
+    Does NOT consume the session (validate does that). The captcha
+    is a maths problem, so the guess sent back is the SOLVED answer
+    (e.g. "55"), with the raw question kept as captcha_question.
+    OCR failure must not fail the call: guess "" + ocr_ok false,
+    ocr_error says why. A blob without an embedded image (from
+    before v4.9.116) is a bad session.
+    """
+    req, err = _check_validate_body(body, ())
+    if err is not None:
+        return err
+    sess = _verify_session(req.get("session_id"), "brn")
+    if sess is None or not sess.get("image_b64"):
+        return (
+            400,
+            {"ok": False, "error": "session expired", "code": "bad_session"},
+        )
+    try:
+        image = base64.b64decode(sess["image_b64"])
+    except Exception:
+        return (
+            400,
+            {"ok": False, "error": "session expired", "code": "bad_session"},
+        )
+    raw, ocr_err = await _ocr_captcha(image, sess.get("mime") or "image/gif", label="brn")
+    solved = _solve_math_captcha(raw)
+    return (
+        200,
+        {
+            "ok": True,
+            "captcha_guess": solved if solved else raw,
             "captcha_question": raw,
-            "ocr_ok": bool(guess),
+            "ocr_ok": bool(solved if solved else raw),
             "ocr_error": ocr_err,
         },
     )

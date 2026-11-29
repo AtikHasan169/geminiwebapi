@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the /api/nid/* and /api/brn/* identity-check endpoints.
 
-Mirrors the dummy site's tests/nid_proxy_test.py (11 checks) and
-tests/brn_proxy_test.py (12 checks), driving the REAL FastAPI app
+Mirrors the dummy site's tests/nid_proxy_test.py (13 checks) and
+tests/brn_proxy_test.py (14 checks), driving the REAL FastAPI app
 (TestClient) against tiny fake NID/BDRIS sites, so no internet, no
 real NID/BRN and no Gemini call are needed. OCR is faked by patching
 identity_check.run_stateless_generate.
@@ -10,7 +10,7 @@ identity_check.run_stateless_generate.
 One deliberate difference from the dummy: sessions are stateless
 HMAC-signed blobs, not server-side records, so a blob is NOT
 consumed by validate — it stays usable until its 10-minute expiry
-(test_08 in each class pins this instead of the dummy's
+(NID test_10 / BRN test_13 pin this instead of the dummy's
 "consumes session" check).
 
 Run offline:  python3 tests/test_identity_check.py
@@ -341,14 +341,30 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"ok": True})
 
-    def test_02_start_returns_captcha_and_ocr_guess(self):
+    def test_02_start_returns_captcha_only_no_ocr_wait(self):
+        # (v4.9.116) Start returns the session + image at once and does
+        # NOT wait for OCR: no guess fields at all, and no OCR or usage
+        # call happens at start.
         payload = self.start_session()
         self.assertIn("session_id", payload)
         self.assertTrue(payload["captcha_image"].startswith("data:image/png;base64,"))
         image = base64.b64decode(payload["captcha_image"].split(",", 1)[1])
         self.assertEqual(image, PNG_1X1)
-        self.assertEqual(payload["captcha_guess"], "AB12")
-        self.assertTrue(payload["ocr_ok"])
+        self.assertNotIn("captcha_guess", payload)
+        self.assertNotIn("ocr_ok", payload)
+        self.assertEqual(self.ocr.calls, 0)
+        self.assertEqual(self.usage.check_calls, 0)
+
+    def test_03_guess_returns_ocr_reading(self):
+        payload = self.start_session()
+        resp = self.client.post(
+            "/api/nid/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["captcha_guess"], "AB12")
+        self.assertTrue(out["ocr_ok"])
         # The OCR call was counted through the usage system.
         self.assertEqual(self.usage.check_calls, 1)
         self.assertEqual(self.usage.record_calls, 1)
@@ -356,15 +372,26 @@ class NIDTest(IdentityTestBase):
         # The captcha file handed to OCR was the PNG from the NID site.
         self.assertEqual(self.ocr.last_file_bytes, PNG_1X1)
 
-    def test_03_start_ocr_failing_still_returns_image(self):
+    def test_04_guess_unknown_session_fails(self):
+        resp = self.client.post("/api/nid/guess", json={"session_id": "nope"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["code"], "bad_session")
+
+    def test_05_guess_ocr_failing_still_returns_image(self):
         self.ocr.fail_times = 99
         payload = self.start_session()
         self.assertTrue(payload["captcha_image"].startswith("data:image/png;base64,"))
-        self.assertEqual(payload["captcha_guess"], "")
-        self.assertFalse(payload["ocr_ok"])
-        self.assertEqual(payload["ocr_error"], "failed")
+        resp = self.client.post(
+            "/api/nid/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["captcha_guess"], "")
+        self.assertFalse(out["ocr_ok"])
+        self.assertEqual(out["ocr_error"], "failed")
 
-    def test_04_validate_success_returns_json_and_fields(self):
+    def test_06_validate_success_returns_json_and_fields(self):
         payload = self.start_session()
         resp = self.client.post(
             "/api/nid/validate",
@@ -406,7 +433,7 @@ class NIDTest(IdentityTestBase):
                      "year=1990", "captcha=AB12"):
             self.assertIn(pair, form)
 
-    def test_05_validate_failure_has_no_fields(self):
+    def test_07_validate_failure_has_no_fields(self):
         FakeNIDHandler.VALIDATE_MODE = "failure"
         try:
             payload = self.start_session()
@@ -429,7 +456,7 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(out["result"]["status"], "FAILURE")
         self.assertNotIn("fields", out)
 
-    def test_06_validate_unknown_session(self):
+    def test_08_validate_unknown_session(self):
         resp = self.client.post(
             "/api/nid/validate",
             json={
@@ -445,7 +472,7 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(resp.json()["code"], "bad_session")
         self.assertFalse(resp.json()["ok"])
 
-    def test_07_validate_expired_session(self):
+    def test_09_validate_expired_session(self):
         # A blob signed with a past expiry is rejected.
         blob = identity_check._sign_session(
             {"kind": "nid", "exp": time.time() - 700, "csrf": "x", "cookies": []}
@@ -464,7 +491,7 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.json()["code"], "bad_session")
 
-    def test_08_validate_blob_reusable_within_window(self):
+    def test_10_validate_blob_reusable_within_window(self):
         # Stateless difference from the dummy (whose in-memory session
         # was consumed): the signed blob stays usable until its
         # 10-minute expiry. The NID site itself rejects a reused
@@ -484,7 +511,7 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertTrue(resp.json()["ok"])
 
-    def test_09_validate_nid_site_down(self):
+    def test_11_validate_nid_site_down(self):
         payload = self.start_session()
         old_base = identity_check.NID_BASE
         identity_check.NID_BASE = "http://127.0.0.1:1"  # closed port
@@ -506,31 +533,42 @@ class NIDTest(IdentityTestBase):
         self.assertEqual(resp.json()["code"], "nid_unreachable")
         self.assertFalse(resp.json()["ok"])
 
-    def test_10_ocr_stall_gives_up_at_timeout(self):
+    def test_12_ocr_stall_gives_up_at_timeout(self):
         # A stalled OCR endpoint used to hold a start for minutes; the
         # OCR call gives up at OCR_TIMEOUT_S and returns ("", "timeout").
-        # A slow stall is NOT retried — the first attempt already ate
-        # the timeout — so the bound holds even with the retry in place.
+        # (v4.9.116) The stall now holds only the /guess call, never
+        # start. A slow stall is NOT retried — the first attempt already
+        # ate the timeout — so the bound holds even with the retry in
+        # place.
         self.ocr.sleep_s = 2.0
         old_timeout = identity_check.OCR_TIMEOUT_S
         identity_check.OCR_TIMEOUT_S = 0.5
         try:
-            t0 = time.time()
             payload = self.start_session()
+            t0 = time.time()
+            resp = self.client.post(
+                "/api/nid/guess", json={"session_id": payload["session_id"]}
+            )
             dt = time.time() - t0
         finally:
             identity_check.OCR_TIMEOUT_S = old_timeout
-        self.assertEqual(payload["captcha_guess"], "")
-        self.assertEqual(payload["ocr_error"], "timeout")
-        self.assertFalse(payload["ocr_ok"])
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertEqual(out["captcha_guess"], "")
+        self.assertEqual(out["ocr_error"], "timeout")
+        self.assertFalse(out["ocr_ok"])
         self.assertLess(dt, 3, "stalled OCR took %.2fs" % dt)
 
-    def test_11_ocr_fast_retry_and_quota(self):
+    def test_13_ocr_fast_retry_and_quota(self):
         # A fast failure is retried once — the OCR service sometimes
         # drops the first call and answers the second.
         self.ocr.fail_times = 1
         payload = self.start_session()
-        self.assertEqual(payload["captcha_guess"], "AB12")
+        resp = self.client.post(
+            "/api/nid/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["captcha_guess"], "AB12")
         self.assertEqual(self.ocr.calls, 2, "fast OCR failure was not retried")
 
         # A refused usage reservation only skips the guess: start still
@@ -538,9 +576,12 @@ class NIDTest(IdentityTestBase):
         self.usage.allow = False
         payload = self.start_session()
         self.assertTrue(payload["captcha_image"].startswith("data:image/png;base64,"))
-        self.assertEqual(payload["captcha_guess"], "")
-        self.assertFalse(payload["ocr_ok"])
-
+        resp = self.client.post(
+            "/api/nid/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["captcha_guess"], "")
+        self.assertFalse(resp.json()["ocr_ok"])
 
 # ---------------------------------------------------------------------------
 # BRN (mirrors dummy tests/brn_proxy_test.py)
@@ -588,38 +629,69 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"ok": True})
 
-    def test_02_start_returns_gif_and_solved_maths_guess(self):
+    def test_02_start_returns_gif_only_no_ocr_wait(self):
+        # (v4.9.116) Start returns the session + image at once and does
+        # NOT wait for OCR: no guess fields at all, and no OCR call
+        # happens at start.
         payload = self.start_session()
         self.assertIn("session_id", payload)
         self.assertTrue(payload["captcha_image"].startswith("data:image/gif;base64,"))
         image = base64.b64decode(payload["captcha_image"].split(",", 1)[1])
         self.assertEqual(image, GIF_1X1)
+        self.assertNotIn("captcha_guess", payload)
+        self.assertNotIn("captcha_question", payload)
+        self.assertNotIn("ocr_ok", payload)
+        self.assertEqual(self.ocr.calls, 0)
+
+    def test_03_guess_returns_solved_maths_answer(self):
+        payload = self.start_session()
+        resp = self.client.post(
+            "/api/brn/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertTrue(out["ok"])
         # OCR read "35+20=?" — the guess is the SOLVED answer, and the
         # raw question is kept separately.
-        self.assertEqual(payload["captcha_guess"], "55")
-        self.assertEqual(payload["captcha_question"], "35+20=?")
-        self.assertTrue(payload["ocr_ok"])
+        self.assertEqual(out["captcha_guess"], "55")
+        self.assertEqual(out["captcha_question"], "35+20=?")
+        self.assertTrue(out["ocr_ok"])
         # The OCR call was counted, and the captcha file handed to OCR
         # was the GIF from BDRIS, not a PNG.
         self.assertEqual(self.usage.check_calls, 1)
         self.assertEqual(self.usage.record_calls, 1)
         self.assertEqual(self.ocr.last_file_bytes, GIF_1X1)
 
-    def test_03_start_ocr_failing_still_returns_image(self):
+    def test_04_guess_unknown_session_fails(self):
+        resp = self.client.post("/api/brn/guess", json={"session_id": "nope"})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.json()["code"], "bad_session")
+
+    def test_05_guess_ocr_failing_still_returns_image(self):
         self.ocr.fail_times = 99
         payload = self.start_session()
         self.assertTrue(payload["captcha_image"].startswith("data:image/gif;base64,"))
-        self.assertEqual(payload["captcha_guess"], "")
-        self.assertEqual(payload["captcha_question"], "")
-        self.assertFalse(payload["ocr_ok"])
+        resp = self.client.post(
+            "/api/brn/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        out = resp.json()
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["captcha_guess"], "")
+        self.assertEqual(out["captcha_question"], "")
+        self.assertFalse(out["ocr_ok"])
 
-    def test_04_start_non_maths_captcha_passes_raw_text(self):
+    def test_06_guess_non_maths_captcha_passes_raw_text(self):
         self.ocr.text = '{"captcha": "AB12"}'
         payload = self.start_session()
-        self.assertEqual(payload["captcha_guess"], "AB12")
-        self.assertEqual(payload["captcha_question"], "AB12")
+        resp = self.client.post(
+            "/api/brn/guess", json={"session_id": payload["session_id"]}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["captcha_guess"], "AB12")
+        self.assertEqual(resp.json()["captcha_question"], "AB12")
 
-    def test_05_validate_success_returns_parsed_record(self):
+    def test_07_validate_success_returns_parsed_record(self):
         payload = self.start_session()
         resp = self.client.post(
             "/api/brn/validate", json=self.validate_body(payload["session_id"])
@@ -666,7 +738,7 @@ class BRNTest(IdentityTestBase):
             FakeBDRISHandler.last_search_cookie or "",
         )
 
-    def test_06_validate_not_found(self):
+    def test_08_validate_not_found(self):
         FakeBDRISHandler.SEARCH_MODE = "not_found"
         try:
             payload = self.start_session()
@@ -681,7 +753,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(out["result"]["status"], "FAILED")
         self.assertEqual(out["result"]["error"], "No Record Found")
 
-    def test_07_validate_danger_message_is_reported(self):
+    def test_09_validate_danger_message_is_reported(self):
         FakeBDRISHandler.SEARCH_MODE = "danger"
         try:
             payload = self.start_session()
@@ -694,7 +766,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.json()["result"]["status"], "FAILED")
         self.assertEqual(resp.json()["result"]["error"], "The Captcha is not valid.")
 
-    def test_08_validate_bad_shape_fails_cleanly(self):
+    def test_10_validate_bad_shape_fails_cleanly(self):
         FakeBDRISHandler.SEARCH_MODE = "bad_shape"
         try:
             payload = self.start_session()
@@ -707,7 +779,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.json()["result"]["status"], "FAILED")
         self.assertIn("Unexpected result page shape", resp.json()["result"]["error"])
 
-    def test_09_validate_unknown_session(self):
+    def test_11_validate_unknown_session(self):
         resp = self.client.post(
             "/api/brn/validate", json=self.validate_body("does-not-exist")
         )
@@ -715,7 +787,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.json()["code"], "bad_session")
         self.assertFalse(resp.json()["ok"])
 
-    def test_10_validate_missing_field(self):
+    def test_12_validate_missing_field(self):
         payload = self.start_session()
         body = self.validate_body(payload["session_id"])
         del body["captcha"]
@@ -723,7 +795,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.json()["code"], "bad_request")
 
-    def test_11_validate_blob_reusable_within_window(self):
+    def test_13_validate_blob_reusable_within_window(self):
         # Stateless, like NID test_08: the signed blob is not consumed.
         payload = self.start_session()
         body = self.validate_body(payload["session_id"])
@@ -733,7 +805,7 @@ class BRNTest(IdentityTestBase):
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertTrue(resp.json()["ok"])
 
-    def test_12_solve_math_captcha(self):
+    def test_14_solve_math_captcha(self):
         solve = identity_check._solve_math_captcha
         self.assertEqual(solve("35+20=?"), "55")
         self.assertEqual(solve("74-6=?"), "68")

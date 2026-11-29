@@ -21,7 +21,7 @@ Unzip this package into the repo root (`geminiwebapi/`):
 |---|---|
 | `api/identity_check.py` | `api/identity_check.py` (new) — NID + BRN logic: sessions, CSRF, captcha, OCR, validate, maths solver, name extraction |
 | `api/identity_routes.py` | `api/identity_routes.py` (new) — FastAPI routes + `register_identity_routes(app)` |
-| `patches/index.patch` | apply with `git apply patches/index.patch` — adds the import + `register_identity_routes(app)` call to `api/index.py` |
+| `patches/index.patch` | Already applied in the repo (2026-11-29, commit `0617953`) — do NOT apply again. Kept in the zip only as the record of what the wiring was. |
 | `tests/test_identity_check.py` | `tests/test_identity_check.py` (new) — offline tests, fake NID/BDRIS servers |
 | `README_IDENTITY_CHECK.md` | this file |
 
@@ -29,10 +29,13 @@ No new dependencies: stdlib only for the upstream calls
 (`urllib`, `http.cookiejar`, `html.parser`, `re`). `requirements.txt`
 is untouched.
 
-## Install
+## Install (v4.9.116 — only the two api files changed)
+
+The index.py wiring is already in the repo — copy just the two
+changed files, then compile + test:
 
 ```sh
-git apply patches/index.patch
+cp api/identity_check.py api/identity_routes.py <repo>/api/
 python3 -m py_compile api/identity_check.py api/identity_routes.py api/index.py
 python3 tests/test_identity_check.py   # offline, no token, no internet
 ```
@@ -42,9 +45,11 @@ Then commit and push; Vercel deploys. The panel URLs are:
 ```
 https://<your-teal-domain>/api/nid/health
 https://<your-teal-domain>/api/nid/start
+https://<your-teal-domain>/api/nid/guess
 https://<your-teal-domain>/api/nid/validate
 https://<your-teal-domain>/api/brn/health
 https://<your-teal-domain>/api/brn/start
+https://<your-teal-domain>/api/brn/guess
 https://<your-teal-domain>/api/brn/validate
 ```
 
@@ -69,22 +74,32 @@ Field names are identical, so the panel works unchanged apart from
 the base URL.
 
 - `GET /api/nid/health` → `200 {"ok": true}` (same for `/api/brn/health`)
-- `POST /api/nid/start` (no body) → `200 {"ok": true, "session_id", "captcha_image": "data:image/png;base64,...", "captcha_guess", "ocr_ok", "ocr_error"}` or `502 {"ok": false, "error", "code": "nid_unreachable"}`
-  - `captcha_guess` is the OCR read; `ocr_ok` false + `ocr_error`
-    (`timeout` / `failed`) means the panel shows the captcha box for
-    a manual answer. OCR failure never fails start.
+- `POST /api/nid/start` (no body) → `200 {"ok": true, "session_id", "captcha_image": "data:image/png;base64,..."}` or `502 {"ok": false, "error", "code": "nid_unreachable"}`
+  - (v4.9.116) Start returns the session + image at once and does
+    NOT wait for OCR — no guess fields — so the panel can show the
+    captcha immediately and let the user type while the AI reads.
   - `session_id` is an opaque HMAC-signed blob (cookies + CSRF +
-    10-minute expiry). Never log it or put it in a URL.
+    the captcha image + 10-minute expiry). Never log it or put it
+    in a URL.
+- `POST /api/nid/guess` `{"session_id"}` → `200 {"ok": true, "captcha_guess", "ocr_ok", "ocr_error"}` or `400 {"ok": false, "error", "code": "bad_session"}` (unknown/expired blob, or a blob from before v4.9.116 with no embedded image)
+  - `captcha_guess` is the OCR read; `ocr_ok` false + `ocr_error`
+    (`no_token` / `timeout` / `failed`) means the panel shows the
+    guess failure reason instead of a bare "captcha unreadable".
+    OCR failure never fails the call. Guess does NOT consume the
+    session — validate does that (a blob stays replayable inside
+    its window; the NID site itself rejects a reused captcha).
 - `POST /api/nid/validate` `{session_id, nid, day, month, year, captcha}` → `200 {"ok": true, "result": {...}, "fields": [...]?}` (`fields` only on SUCCESS, the next step's form fields), `400 {"ok": false, "error", "code": "bad_request" | "bad_session"}`, `502 nid_unreachable`
-- `POST /api/brn/start` → same shape as NID start, plus
-  `"captcha_question"` (the raw OCR text). The captcha is a maths
-  problem, so `captcha_guess` is the SOLVED answer (e.g. `"55"`).
-  `captcha_image` is a GIF data URL.
+- `POST /api/brn/start` → same shape as NID start (session +
+  image only). `captcha_image` is a GIF data URL.
+- `POST /api/brn/guess` `{"session_id"}` → same shape as NID
+  guess, plus `"captcha_question"` (the raw OCR text). The captcha
+  is a maths problem, so `captcha_guess` is the SOLVED answer
+  (e.g. `"55"`).
 - `POST /api/brn/validate` `{session_id, brn, day, month, year, captcha}` → `200 {"ok": true, "result": {"status": "SUCCESS", "data": {...}}}` or `{"status": "FAILED", "error": "..."}`. On SUCCESS, `data` carries the full BDRIS record, including `name_bangla`, `father_bangla`, `mother_bangla` for the panel's exact name check. A wrong BRN + DOB returns FAILED `"No Record Found"`.
 
 ## Security / trade-offs (read before deploying)
 
-- **No auth on these six endpoints, by design.** The panel calls
+- **No auth on these eight endpoints, by design.** The panel calls
   them from the browser with no token, and a Bearer token in panel
   JS would be public. Instead, every OCR call is counted through
   the existing usage system (`check_and_reserve_usage` /
@@ -105,19 +120,22 @@ the base URL.
 
 ## Panel side (still to do, separate work)
 
-The panel (sidepanel.js v4.9.111-live) currently calls relative
-`/__nid__/` + `/__brn__/` paths. A future panel version needs the
-proxy-address setting (localStorage, e.g. `fc_pro_check_proxy`) so
-the health/start/validate calls go to
-`<proxy>/api/nid/...` and `<proxy>/api/brn/...` instead. Until that
-panel version ships, these endpoints are live but unused by the panel.
+The panel (sidepanel.js v4.9.116-live) calls relative
+`/__nid__/` + `/__brn__/` paths by default, or the proxy address
+from the Settings drawer (localStorage `fc_pro_check_proxy`) —
+e.g. `https://geminiwebapi-teal.vercel.app` — so the health /
+start / guess / validate calls go to `<proxy>/api/nid/...` and
+`<proxy>/api/brn/...` instead. The panel shows the captcha image
+as soon as start returns and reads the AI guess through `/guess`
+in parallel, so a slow OCR never blocks a manual answer.
 
 ## Tests
 
 `tests/test_identity_check.py` (stdlib unittest, FastAPI TestClient)
-mirrors the dummy's `tests/nid_proxy_test.py` (11 checks) and
-`tests/brn_proxy_test.py` (12 checks): health, start captcha +
-guess, OCR failure still returns the image, validate success /
+mirrors the dummy's `tests/nid_proxy_test.py` (13 checks) and
+`tests/brn_proxy_test.py` (14 checks): health, start captcha
+(without waiting for OCR), separate guess call, guess caching +
+unknown session, OCR failure still returns the image, validate success /
 failure / unknown + expired session, blob reuse inside the window,
 upstream down, OCR stall timeout, fast OCR retry + quota refusal,
 maths solver both shapes (`2+2=?` and bare `2+2`, `+`/`-`/`x`/`/`,

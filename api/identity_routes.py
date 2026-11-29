@@ -4,7 +4,7 @@ Registered by register_identity_routes(app) — api/index.py calls it
 once after the CORS middleware is set up. Paths are /api/nid/* and
 /api/brn/* (the Vercel app routes /api/* to index.py).
 
-No auth on these six routes, by design: the Family Card panel calls
+No auth on these eight routes, by design: the Family Card panel calls
 them from the browser with no token, and a Bearer token in panel JS
 would be public. Abuse is bounded by the usage system — each OCR
 call is counted against the gemini-2.5-flash quota (see
@@ -41,7 +41,7 @@ def _bad_json():
 
 
 def register_identity_routes(app) -> None:
-    """Attach the six identity-check routes to the FastAPI app."""
+    """Attach the eight identity-check routes to the FastAPI app."""
 
     @app.get("/api/nid/health")
     async def nid_health():
@@ -50,6 +50,14 @@ def register_identity_routes(app) -> None:
     @app.post("/api/nid/start")
     async def nid_start():
         status, payload = await identity_check.nid_start()
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/nid/guess")
+    async def nid_guess(request: Request):
+        body = await _read_json_body(request)
+        if body is None:
+            return _bad_json()
+        status, payload = await identity_check.nid_guess(body)
         return JSONResponse(status_code=status, content=payload)
 
     @app.post("/api/nid/validate")
@@ -67,6 +75,14 @@ def register_identity_routes(app) -> None:
     @app.post("/api/brn/start")
     async def brn_start():
         status, payload = await identity_check.brn_start()
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/brn/guess")
+    async def brn_guess(request: Request):
+        body = await _read_json_body(request)
+        if body is None:
+            return _bad_json()
+        status, payload = await identity_check.brn_guess(body)
         return JSONResponse(status_code=status, content=payload)
 
     @app.post("/api/brn/validate")
