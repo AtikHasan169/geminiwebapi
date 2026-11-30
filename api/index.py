@@ -462,6 +462,8 @@ PYTHON_EXPORT_FILES = [
     "api/cookie_store.py",
     "api/gemini_service.py",
     "api/auth.py",
+    "api/identity_check.py",
+    "api/identity_routes.py",
     "requirements.txt",
     "vercel.json",
     "railway.json",

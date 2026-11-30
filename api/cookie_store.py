@@ -554,18 +554,30 @@ def _get_env_auth_user() -> str:
     return ""
 
 
-def get_active_cookies() -> Optional[Dict[str, Any]]:
-    global _memory_store, _memory_backend
-    if _memory_store is None:
+_memory_store_loaded_at: float = 0.0
+_MONGO_COOKIE_SYNC_TTL_S: float = 15.0
+
+
+def get_active_cookies(force_reload: bool = False) -> Optional[Dict[str, Any]]:
+    global _memory_store, _memory_backend, _memory_store_loaded_at
+    now = time.time()
+    should_sync_mongo = (
+        force_reload
+        or _memory_store is None
+        or (bool(get_mongo_uri()) and (now - _memory_store_loaded_at) >= _MONGO_COOKIE_SYNC_TTL_S)
+    )
+    if should_sync_mongo:
         mongo_record = _load_from_mongo()
         if mongo_record is not None:
             _memory_store = mongo_record
             _memory_backend = "mongodb"
-        else:
+            _memory_store_loaded_at = now
+        elif _memory_store is None:
             disk_record = _load_from_disk()
             if disk_record is not None:
                 _memory_store = disk_record
                 _memory_backend = "file"
+                _memory_store_loaded_at = now
 
     if _memory_store is not None:
         return {

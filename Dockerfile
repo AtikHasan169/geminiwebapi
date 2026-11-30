@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package.json tsconfig.json vite.config.ts index.html ./
 COPY src/ ./src/
 
-RUN npm install --no-audit --no-fund && npm run build
+RUN npm install --legacy-peer-deps --no-audit --no-fund && npm run build
 
 # Stage 2: Production Python FastAPI + gemini-webapi Runtime (Railway / Docker / VPS)
 FROM python:3.11-slim
