@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -140,7 +141,10 @@ register_identity_routes(app)
 @app.on_event("startup")
 async def _startup_prewarm() -> None:
     if not os.getenv("VERCEL"):
-        asyncio.create_task(prewarm_gemini_session())
+        try:
+            asyncio.create_task(prewarm_gemini_session())
+        except Exception:
+            pass
 
 
 class LoginRequest(BaseModel):
