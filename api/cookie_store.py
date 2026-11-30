@@ -76,7 +76,7 @@ def _clean_env_value(raw: Optional[str]) -> str:
 
 
 def get_mongo_uri() -> str:
-    for key in ("MONGODB_URI", "MONGO_URI", "MONGODB_URL"):
+    for key in ("MONGODB_URI", "MONGO_URL", "MONGO_URI", "MONGODB_URL"):
         val = _clean_env_value(os.getenv(key, ""))
         if val:
             return val
@@ -245,13 +245,23 @@ def compute_fingerprint(psid: str, auth_user: str = "") -> str:
 
 
 def _get_store_path() -> Path:
-    raw = os.getenv("COOKIE_STORE_PATH", "/tmp/gemini_cookie_store.enc").strip()
-    return Path(raw or "/tmp/gemini_cookie_store.enc")
+    raw = os.getenv("COOKIE_STORE_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    railway_vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if railway_vol:
+        return Path(railway_vol) / "gemini_cookie_store.enc"
+    return Path("/tmp/gemini_cookie_store.enc")
 
 
 def _get_usage_store_path() -> Path:
-    raw = os.getenv("USAGE_STORE_PATH", "/tmp/gemini_usage_store.json").strip()
-    return Path(raw or "/tmp/gemini_usage_store.json")
+    raw = os.getenv("USAGE_STORE_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    railway_vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if railway_vol:
+        return Path(railway_vol) / "gemini_usage_store.json"
+    return Path("/tmp/gemini_usage_store.json")
 
 
 def _get_secret_material() -> str:

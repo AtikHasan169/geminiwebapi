@@ -30,7 +30,7 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const SESSION_COOKIE_NAME = 'gateway_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12;
 const MAX_TOTAL_BYTES = 4_500_000;
@@ -196,12 +196,18 @@ function getSigningKey(): string {
 
 function getCookieStorePath(): string {
   const configured = cleanEnvValue(process.env.COOKIE_STORE_PATH);
-  return configured || path.join(os.tmpdir(), 'gemini_cookie_store.enc');
+  if (configured) return configured;
+  const railwayVol = cleanEnvValue(process.env.RAILWAY_VOLUME_MOUNT_PATH);
+  if (railwayVol) return path.join(railwayVol, 'gemini_cookie_store.enc');
+  return path.join(os.tmpdir(), 'gemini_cookie_store.enc');
 }
 
 function getUsageStorePath(): string {
   const configured = cleanEnvValue(process.env.USAGE_STORE_PATH);
-  return configured || path.join(os.tmpdir(), 'gemini_usage_store.json');
+  if (configured) return configured;
+  const railwayVol = cleanEnvValue(process.env.RAILWAY_VOLUME_MOUNT_PATH);
+  if (railwayVol) return path.join(railwayVol, 'gemini_usage_store.json');
+  return path.join(os.tmpdir(), 'gemini_usage_store.json');
 }
 
 function deriveEncryptionKey(): Buffer {
@@ -1549,6 +1555,7 @@ const PYTHON_EXPORT_FILES = [
   'frontend/app.js',
   'requirements.txt',
   'vercel.json',
+  'railway.json',
   'Dockerfile',
   'README.md',
 ];

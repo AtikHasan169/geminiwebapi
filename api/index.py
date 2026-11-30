@@ -464,6 +464,7 @@ PYTHON_EXPORT_FILES = [
     "api/auth.py",
     "requirements.txt",
     "vercel.json",
+    "railway.json",
     "Dockerfile",
     "README.md",
 ]
@@ -1407,12 +1408,20 @@ async def gemini_native_generate(
 
 
 if not os.getenv("VERCEL"):
+    from fastapi.responses import FileResponse
     from fastapi.staticfiles import StaticFiles
 
     _root_dir = Path(__file__).resolve().parent.parent
     _dist_dir = _root_dir / "dist"
     _frontend_dir = _root_dir / "frontend"
-    if _dist_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")
-    elif _frontend_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")
+    _spa_dir = _dist_dir if _dist_dir.is_dir() else (_frontend_dir if _frontend_dir.is_dir() else None)
+
+    if _spa_dir is not None:
+        _index_html = _spa_dir / "index.html"
+
+        @app.get("/admin", include_in_schema=False)
+        @app.get("/admin/{rest_of_path:path}", include_in_schema=False)
+        async def serve_spa_admin(rest_of_path: str = ""):
+            return FileResponse(str(_index_html))
+
+        app.mount("/", StaticFiles(directory=str(_spa_dir), html=True), name="frontend")

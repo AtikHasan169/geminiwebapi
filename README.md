@@ -245,6 +245,18 @@ npm run build
 npm start
 ```
 
-### Vercel Deployment (React Studio + Python FastAPI Runtime)
+### Railway Deployment (24/7 Container · Multi-Stage Docker + React UI + Python FastAPI)
 
-`vercel.json` is pre-configured to compile the Vite React Studio (`dist/`) via `@vercel/static-build` and route all `/api/*`, `/v1/*`, `/claude/*`, `/v1beta/*`, and `/admin/*` requests to `api/index.py` while serving the SPA at `/` and `/admin`.
+`railway.json` and the multi-stage `Dockerfile` are pre-configured so the exact same repo works on **both Railway and Vercel**:
+
+1. **Push or Connect Repo to Railway**: In Railway, click **New Project &rarr; Deploy from GitHub repo** (or run `railway up` via the Railway CLI).
+2. **Automatic Multi-Stage Build**: Railway reads `railway.json` and builds `Dockerfile` (Stage 1 compiles the Vite React Studio into `dist/`; Stage 2 runs Python FastAPI `uvicorn api.index:app` bound to Railway's dynamic `${PORT:-8000}` with healthchecks on `/api/health`).
+3. **Database / Persistence on Railway** (choose either):
+   - **Option A — Railway MongoDB Service or Atlas (`MONGO_URL` / `MONGODB_URI`)**: Add a MongoDB service in your Railway project and reference `${{MongoDB.MONGO_URL}}` (or set `MONGODB_URI` to MongoDB Atlas). The gateway automatically detects both `MONGODB_URI` and Railway's `MONGO_URL`.
+   - **Option B — Railway Persistent Volume**: Attach a Railway Volume (e.g. mounted at `/data`). The gateway automatically detects `RAILWAY_VOLUME_MOUNT_PATH` and stores encrypted cookies and usage quotas on the persistent volume.
+4. **Environment Variables**: Set `APP_PASSWORD` (recommended) in Railway **Variables**. Because Railway runs a persistent container, `GEMINI_AUTO_REFRESH=true` stays active 24/7 to rotate `__Secure-1PSIDTS` tokens in the background.
+
+### Vercel Deployment (Serverless · React Studio + Python FastAPI Runtime)
+
+`vercel.json` is pre-configured to compile the Vite React Studio (`dist/`) via `@vercel/static-build` and route all `/api/*`, `/v1/*`, `/claude/*`, `/v1beta/*`, and `/admin/*` requests to `api/index.py` while serving the SPA at `/` and `/admin`. Set `MONGODB_URI` and `APP_PASSWORD` in Vercel Project Environment Variables.
+
