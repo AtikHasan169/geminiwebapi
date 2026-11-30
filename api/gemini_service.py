@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import select
 import ssl
 import sys
 import threading
@@ -373,9 +374,10 @@ def _merge_set_cookie_headers(jar: Dict[str, str], headers: List[Tuple[str, str]
 
 
 _SSL_CTX = ssl.create_default_context()
-_KEEPALIVE_POOL: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+_KEEPALIVE_POOL: Dict[Tuple[str, str, int], List[Tuple[float, http.client.HTTPConnection]]] = {}
 _POOL_LOCK = threading.Lock()
 _MAX_POOL_CONNS_PER_HOST = 12
+_MAX_IDLE_CONN_AGE_S = 20.0
 _BG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="gemini_bg")
 
 SESSION_CACHE_TTL_S = 20 * 60  # 20 minutes warm SNlM0e session TTL
@@ -385,17 +387,41 @@ _MODELS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
+def _is_pooled_socket_alive(sock: Any) -> bool:
+    if sock is None:
+        return False
+    try:
+        readable, _, exceptional = select.select([sock], [], [sock], 0)
+        # An idle HTTP/1.1 client socket should never be readable before a request is sent;
+        # if it is readable, the remote server has sent FIN (EOF) or closed the connection.
+        if readable or exceptional:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _checkout_connection(
     scheme: str, host: str, port: int, timeout: int
 ) -> Tuple[http.client.HTTPConnection, bool]:
     key = (scheme, host, port)
+    now = time.time()
     with _POOL_LOCK:
         bucket = _KEEPALIVE_POOL.get(key)
         while bucket:
-            conn = bucket.pop()
-            if getattr(conn, "sock", None) is not None:
-                conn.timeout = timeout
-                return conn, True
+            last_used, conn = bucket.pop()
+            sock = getattr(conn, "sock", None)
+            if (
+                sock is not None
+                and (now - last_used) <= _MAX_IDLE_CONN_AGE_S
+                and _is_pooled_socket_alive(sock)
+            ):
+                try:
+                    conn.timeout = timeout
+                    sock.settimeout(timeout)
+                    return conn, True
+                except Exception:
+                    pass
             try:
                 conn.close()
             except Exception:
@@ -423,10 +449,11 @@ def _return_connection(
             pass
         return
     key = (scheme, host, port)
+    now = time.time()
     with _POOL_LOCK:
         bucket = _KEEPALIVE_POOL.setdefault(key, [])
         if len(bucket) < _MAX_POOL_CONNS_PER_HOST:
-            bucket.append(conn)
+            bucket.append((now, conn))
             return
     try:
         conn.close()
@@ -481,6 +508,7 @@ def _https_request_sync(
 
         for attempt in (1, 2):
             conn, was_pooled = _checkout_connection(scheme, host, port, timeout)
+            attempt_started = time.time()
             try:
                 conn.request(method, path, body=body_bytes, headers=req_headers)
                 resp = conn.getresponse()
@@ -489,12 +517,18 @@ def _https_request_sync(
                 raw_data = resp.read()
                 _return_connection(scheme, host, port, conn, resp_headers)
                 break
-            except Exception:
+            except Exception as exc:
                 try:
                     conn.close()
                 except Exception:
                     pass
-                if was_pooled and attempt == 1:
+                elapsed = time.time() - attempt_started
+                if (
+                    was_pooled
+                    and attempt == 1
+                    and elapsed < 5.0
+                    and not isinstance(exc, TimeoutError)
+                ):
                     # Stale keep-alive socket closed by server; immediately retry on a fresh socket
                     continue
                 raise
@@ -963,13 +997,13 @@ def _get_or_init_session_sync(
         with _CACHE_LOCK:
             cached = _SESSION_CACHE.get(fp)
             if cached is not None and (now - cached[0]) < SESSION_CACHE_TTL_S:
+                # Advance req_id monotonically in the cached entry before cloning
+                next_req_id = int(cached[1].get("req_id", 10_000)) + 100_000
+                cached[1]["req_id"] = next_req_id
                 ctx = copy.deepcopy(cached[1])
-                latest_jar = _build_jar_from_active(active)
-                for k, v in latest_jar.items():
-                    if k and v:
-                        ctx["cookies"][k] = v
-                # Advance req_id monotonically in the cached entry
-                cached[1]["req_id"] = int(cached[1].get("req_id", 10_000)) + 100_000
+                ctx["req_id"] = next_req_id
+                # Give each turn a fresh client_session_id so concurrent requests and background GzXR5e cleanup never collide
+                ctx["client_session_id"] = str(uuid.uuid4()).upper()
                 return ctx, True
 
     ctx = _init_session_sync(active)
@@ -1020,11 +1054,6 @@ def _get_cached_or_discover_raw_models_sync(
         cached = _MODELS_CACHE.get(fingerprint)
         if cached is not None and (now - cached[0]) < MODELS_CACHE_TTL_S:
             return list(cached[1])
-
-    if fast_nonblocking:
-        # Warm the model cache in the background while generation proceeds immediately with REAL_GEMINI_WEB_MODELS
-        _BG_EXECUTOR.submit(_discover_raw_models_from_rpc_sync, copy.deepcopy(ctx), fingerprint, False)
-        return []
 
     return _discover_raw_models_from_rpc_sync(ctx, fingerprint, strict_errors=False)
 
@@ -1133,6 +1162,12 @@ async def discover_models() -> Tuple[List[Dict[str, Any]], bool]:
 
     def _run_discover() -> Tuple[List[Dict[str, Any]], bool]:
         fp = _get_fingerprint(active)
+        now = time.time()
+        with _CACHE_LOCK:
+            cached = _MODELS_CACHE.get(fp)
+            if cached is not None and (now - cached[0]) < MODELS_CACHE_TTL_S and cached[1]:
+                return _build_public_models_from_client(list(cached[1])), True
+
         ctx, _ = _get_or_init_session_sync(active, force_refresh=False)
         raw_models = _discover_raw_models_from_rpc_sync(ctx, fp, strict_errors=True)
 
@@ -1201,7 +1236,8 @@ def _select_target_model(
 
     selected = matched or (candidates[0] if candidates else dict(REAL_GEMINI_WEB_MODELS[0]))
     hay = f"{selected.get('modelName', '')} {selected.get('displayName', '')}".lower()
-    is_naturally_thinking = (
+    is_flash_without_thinking = "flash" in hay and "thinking" not in hay
+    is_naturally_thinking = not is_flash_without_thinking and (
         "thinking" in hay
         or "pro" in hay
         or "research" in hay
@@ -1273,7 +1309,7 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str]:
     mime = (
         "image/png"
         if ext == ".png"
-        else ("image/webp" if ext == ".webp" else "image/jpeg")
+        else ("image/webp" if ext == ".webp" else ("image/gif" if ext == ".gif" else "image/jpeg"))
     )
     safe_name = re.sub(r'["\r\n]', "_", file_path.name) or "image.jpg"
     raw_bytes = file_path.read_bytes()
@@ -1287,10 +1323,11 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str]:
     footer_part = f"\r\n--{boundary}--\r\n".encode("utf-8")
     body = header_part + raw_bytes + footer_part
 
+    # content-push.googleapis.com/upload authenticates via Push-ID / X-Tenant-Id and does not take Google session cookies
     status_code, _, resp_body, _ = _https_request_sync(
         "https://content-push.googleapis.com/upload",
         "POST",
-        ctx["cookies"],
+        {},
         headers={
             "Origin": "https://gemini.google.com",
             "Referer": "https://gemini.google.com/",

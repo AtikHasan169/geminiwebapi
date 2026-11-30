@@ -875,8 +875,10 @@ function selectTargetModel(
 
   let selected = matched || candidates[0] || REAL_GEMINI_WEB_MODELS[0];
   const hay = `${selected.modelName} ${selected.displayName}`.toLowerCase();
+  const isFlashWithoutThinking = hay.includes('flash') && !hay.includes('thinking');
   const isNaturallyThinkingModel =
-    hay.includes('thinking') || hay.includes('pro') || hay.includes('research') || selected.modelNumber >= 2;
+    !isFlashWithoutThinking &&
+    (hay.includes('thinking') || hay.includes('pro') || hay.includes('research') || selected.modelNumber >= 2);
 
   let extendedThinking = false;
   if (resolvedMode === 'off') {
@@ -1187,15 +1189,12 @@ async function getOrInitSession(
   if (!forceRefresh) {
     const cached = sessionCache.get(cacheKey);
     if (cached && now - cached.fetchedAt < SESSION_CACHE_TTL_MS) {
-      const latestJar = buildCookieJarFromInput(input);
-      for (const [k, v] of latestJar.entries()) {
-        if (k && v) cached.ctx.cookies.set(k, v);
-      }
+      cached.ctx.reqId += 100_000;
       const clonedCtx: GeminiSessionContext = {
         ...cached.ctx,
         cookies: new Map(cached.ctx.cookies),
+        clientSessionId: crypto.randomUUID().toUpperCase(),
       };
-      cached.ctx.reqId += 100_000;
       return { ctx: clonedCtx, wasCached: true, cacheKey };
     }
   }
@@ -1272,7 +1271,7 @@ async function uploadImageToGemini(
 
   const res = await httpsRequestRaw('https://content-push.googleapis.com/upload', {
     method: 'POST',
-    jar: ctx.cookies,
+    jar: new Map<string, string>(),
     headers: {
       Origin: 'https://gemini.google.com',
       Referer: 'https://gemini.google.com/',
@@ -1321,15 +1320,16 @@ async function executeSingleTurn(params: {
   if (cachedModels && Date.now() - cachedModels.fetchedAt < RAW_MODELS_CACHE_TTL_MS) {
     models = cachedModels.models;
   } else {
-    // Non-blocking background warm-up of otAQ7b models while generation proceeds immediately
-    void batchExecute(ctx, 'otAQ7b', '[]')
-      .then((statusRes) => {
-        const parsed = parseModelsFromBatchExec(statusRes.body);
-        if (parsed.models.length > 0) {
-          rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
-        }
-      })
-      .catch(() => {});
+    try {
+      const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
+      const parsed = parseModelsFromBatchExec(statusRes.body);
+      if (parsed.models.length > 0) {
+        models = parsed.models;
+        rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
+      }
+    } catch {
+      models = [];
+    }
   }
 
   const {
