@@ -266,7 +266,7 @@ async def _ocr_captcha(
                     CAPTCHA_PROMPT,
                     [tmp_path],
                     requested_model=OCR_MODEL,
-                    thinking_mode="auto",
+                    thinking_mode="off",
                     json_mode=True,
                 ),
                 timeout=OCR_TIMEOUT_S,

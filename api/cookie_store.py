@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -6,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -821,39 +823,59 @@ def _load_usage_state() -> Dict[str, Any]:
     return _usage_memory_state
 
 
+_usage_persist_lock = threading.Lock()
+
+
 def _persist_usage_state(state: Dict[str, Any]) -> str:
     global _usage_memory_state, _usage_storage_backend, _last_mongo_connected, _last_mongo_error
     _usage_memory_state = state
     saved_mongo = False
-    coll = _get_mongo_usage_collection()
-    if coll is not None:
+    with _usage_persist_lock:
+        coll = _get_mongo_usage_collection()
+        if coll is not None:
+            try:
+                coll.update_one(
+                    {"_id": _MONGO_USAGE_DOC_ID},
+                    {
+                        "$set": {
+                            "state": state,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    },
+                    upsert=True,
+                )
+                saved_mongo = True
+                _last_mongo_connected = True
+                _last_mongo_error = None
+            except Exception as exc:
+                _last_mongo_connected = False
+                _last_mongo_error = str(exc)[:180]
+
         try:
-            coll.update_one(
-                {"_id": _MONGO_USAGE_DOC_ID},
-                {
-                    "$set": {
-                        "state": state,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                },
-                upsert=True,
-            )
-            saved_mongo = True
-            _last_mongo_connected = True
-            _last_mongo_error = None
-        except Exception as exc:
-            _last_mongo_connected = False
-            _last_mongo_error = str(exc)[:180]
+            path = _get_usage_store_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
 
-    try:
-        path = _get_usage_store_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8")
-    except OSError:
-        pass
+        _usage_storage_backend = "mongodb" if saved_mongo else "file"
+        return _usage_storage_backend
 
-    _usage_storage_backend = "mongodb" if saved_mongo else "file"
-    return _usage_storage_backend
+
+def _persist_usage_state_background(state: Dict[str, Any]) -> None:
+    global _usage_memory_state
+    _usage_memory_state = state
+    snapshot_copy = copy.deepcopy(state)
+    if os.getenv("VERCEL"):
+        # On Vercel serverless, flush before invocation freezes
+        _persist_usage_state(snapshot_copy)
+    else:
+        # On Railway / persistent containers, flush in background thread for 0ms latency
+        threading.Thread(
+            target=_persist_usage_state,
+            args=(snapshot_copy,),
+            daemon=True,
+        ).start()
 
 
 def _ensure_model_entry(state: Dict[str, Any], model_id: str) -> Tuple[Dict[str, Any], Dict[str, int]]:

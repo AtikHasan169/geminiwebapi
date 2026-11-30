@@ -269,6 +269,35 @@ function buildCookieJarFromInput(input: CookieCredentialsInput): Map<string, str
   return jar;
 }
 
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 32,
+  maxFreeSockets: 16,
+  timeout: 60_000,
+});
+
+const SESSION_CACHE_TTL_MS = 20 * 60 * 1000;
+const RAW_MODELS_CACHE_TTL_MS = 15 * 60 * 1000;
+
+const sessionCache = new Map<
+  string,
+  { ctx: GeminiSessionContext; fetchedAt: number }
+>();
+
+const rawModelsCache = new Map<
+  string,
+  { models: DiscoveredModel[]; fetchedAt: number }
+>();
+
+function getCredentialsKey(creds: CookieCredentialsInput): string {
+  const jar = buildCookieJarFromInput(creds);
+  const psid = jar.get('__Secure-1PSID') || '';
+  const psidts = jar.get('__Secure-1PSIDTS') || '';
+  const authUser = sanitizeAuthUser(creds.authUser);
+  return `${authUser}:${psid.slice(-16)}:${psidts.slice(-16)}`;
+}
+
 function httpsRequestRaw(
   rawUrl: string,
   options: {
@@ -290,6 +319,7 @@ function httpsRequestRaw(
         'User-Agent': USER_AGENT,
         Accept: '*/*',
         'Accept-Language': 'en-US,en;q=0.9',
+        Connection: 'keep-alive',
         ...(options.headers || {}),
       };
       const cookieStr = formatCookieHeader(options.jar);
@@ -311,6 +341,7 @@ function httpsRequestRaw(
           path: `${parsed.pathname}${parsed.search}`,
           method: options.method,
           headers,
+          agent: KEEP_ALIVE_HTTPS_AGENT,
           maxHeaderSize: MAX_HEADER_SIZE,
           timeout: timeoutMs,
         },
@@ -1147,13 +1178,42 @@ export async function rotateGoogleSessionCookies(input: CookieCredentialsInput):
   };
 }
 
+async function getOrInitSession(
+  input: CookieCredentialsInput,
+  forceRefresh = false,
+): Promise<{ ctx: GeminiSessionContext; wasCached: boolean; cacheKey: string }> {
+  const cacheKey = getCredentialsKey(input);
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = sessionCache.get(cacheKey);
+    if (cached && now - cached.fetchedAt < SESSION_CACHE_TTL_MS) {
+      const latestJar = buildCookieJarFromInput(input);
+      for (const [k, v] of latestJar.entries()) {
+        if (k && v) cached.ctx.cookies.set(k, v);
+      }
+      const clonedCtx: GeminiSessionContext = {
+        ...cached.ctx,
+        cookies: new Map(cached.ctx.cookies),
+      };
+      cached.ctx.reqId += 100_000;
+      return { ctx: clonedCtx, wasCached: true, cacheKey };
+    }
+  }
+  const freshCtx = await initSessionFromCredentials(input);
+  sessionCache.set(cacheKey, {
+    fetchedAt: now,
+    ctx: { ...freshCtx, cookies: new Map(freshCtx.cookies) },
+  });
+  return { ctx: freshCtx, wasCached: false, cacheKey };
+}
+
 export async function discoverGeminiAccountModels(input: CookieCredentialsInput): Promise<{
   models: PublicModelInfo[];
   rawModels: DiscoveredModel[];
   authUser?: string;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
-  const ctx = await initSessionFromCredentials(input);
+  const { ctx, cacheKey } = await getOrInitSession(input, false);
   let models: DiscoveredModel[] = [];
 
   try {
@@ -1162,6 +1222,8 @@ export async function discoverGeminiAccountModels(input: CookieCredentialsInput)
     models = parsed.models;
 
     if (parsed.statusCode === 1016 && models.length === 0) {
+      sessionCache.delete(cacheKey);
+      rawModelsCache.delete(cacheKey);
       throw new GeminiWebError(
         'Google session cookies are unauthenticated or expired (1016). Please paste fresh cookies in Cookie Admin.',
         401,
@@ -1174,6 +1236,9 @@ export async function discoverGeminiAccountModels(input: CookieCredentialsInput)
         403,
         'LOCATION_REJECTED',
       );
+    }
+    if (models.length > 0) {
+      rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models });
     }
   } catch (err) {
     if (err instanceof GeminiWebError) {
@@ -1237,6 +1302,7 @@ async function executeSingleTurn(params: {
   requestedModel?: string;
   thinkingMode?: ThinkingMode | string | null;
   extendedThinking?: boolean;
+  forceFreshSession?: boolean;
 }): Promise<{
   text: string;
   thoughts: string;
@@ -1245,33 +1311,25 @@ async function executeSingleTurn(params: {
   thinkingEnabled: boolean;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
-  const ctx = await initSessionFromCredentials(params.credentials);
+  const { ctx, wasCached, cacheKey } = await getOrInitSession(
+    params.credentials,
+    Boolean(params.forceFreshSession),
+  );
+
   let models: DiscoveredModel[] = [];
-
-  try {
-    const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
-    const parsed = parseModelsFromBatchExec(statusRes.body);
-    models = parsed.models;
-
-    if (parsed.statusCode === 1016 && models.length === 0) {
-      throw new GeminiWebError(
-        'Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.',
-        401,
-        'AUTH_ERROR',
-      );
-    }
-    if (parsed.statusCode === 1060) {
-      throw new GeminiWebError(
-        'Gemini web access is not supported in this server location (1060).',
-        403,
-        'LOCATION_REJECTED',
-      );
-    }
-  } catch (err) {
-    if (err instanceof GeminiWebError) {
-      throw err;
-    }
-    models = [];
+  const cachedModels = rawModelsCache.get(cacheKey);
+  if (cachedModels && Date.now() - cachedModels.fetchedAt < RAW_MODELS_CACHE_TTL_MS) {
+    models = cachedModels.models;
+  } else {
+    // Non-blocking background warm-up of otAQ7b models while generation proceeds immediately
+    void batchExecute(ctx, 'otAQ7b', '[]')
+      .then((statusRes) => {
+        const parsed = parseModelsFromBatchExec(statusRes.body);
+        if (parsed.models.length > 0) {
+          rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
+        }
+      })
+      .catch(() => {});
   }
 
   const {
@@ -1361,6 +1419,11 @@ async function executeSingleTurn(params: {
       body: form,
       timeoutMs: 90_000,
     });
+
+    if ((genRes.statusCode === 401 || genRes.statusCode === 403) && wasCached && !params.forceFreshSession) {
+      sessionCache.delete(cacheKey);
+      return executeSingleTurn({ ...params, forceFreshSession: true });
+    }
 
     if (genRes.statusCode === 429) {
       throw new GeminiWebError(
@@ -1475,11 +1538,22 @@ async function executeSingleTurn(params: {
     }
 
     if (!finalText) {
+      if (wasCached && !params.forceFreshSession) {
+        sessionCache.delete(cacheKey);
+        return executeSingleTurn({ ...params, forceFreshSession: true });
+      }
       throw new GeminiWebError(
         'Gemini returned an empty response. Your cookies may need refreshing in Cookie Admin.',
         502,
         'EMPTY_RESPONSE',
       );
+    }
+
+    const cachedEntry = sessionCache.get(cacheKey);
+    if (cachedEntry) {
+      for (const [k, v] of ctx.cookies.entries()) {
+        if (k && v) cachedEntry.ctx.cookies.set(k, v);
+      }
     }
 
     return {
@@ -1492,7 +1566,8 @@ async function executeSingleTurn(params: {
     };
   } finally {
     if (cid) {
-      await batchExecute(ctx, 'GzXR5e', JSON.stringify([cid])).catch(() => {});
+      // Fire-and-forget temporary chat deletion so HTTP response returns immediately
+      void batchExecute(ctx, 'GzXR5e', JSON.stringify([cid])).catch(() => {});
     }
   }
 }

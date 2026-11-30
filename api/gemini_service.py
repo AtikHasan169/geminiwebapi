@@ -1,4 +1,6 @@
 import asyncio
+import concurrent.futures
+import copy
 import http.client
 import json
 import os
@@ -6,6 +8,8 @@ import random
 import re
 import ssl
 import sys
+import threading
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
@@ -20,6 +24,7 @@ if _API_DIR not in sys.path:
 
 try:
     from api.cookie_store import (
+        compute_fingerprint,
         format_cookie_header,
         get_active_cookies,
         parse_cookie_header,
@@ -28,6 +33,7 @@ try:
     )
 except ImportError:
     from cookie_store import (  # type: ignore[no-redef]
+        compute_fingerprint,
         format_cookie_header,
         get_active_cookies,
         parse_cookie_header,
@@ -366,6 +372,68 @@ def _merge_set_cookie_headers(jar: Dict[str, str], headers: List[Tuple[str, str]
             jar[k] = v
 
 
+_SSL_CTX = ssl.create_default_context()
+_KEEPALIVE_POOL: Dict[Tuple[str, str, int], List[http.client.HTTPConnection]] = {}
+_POOL_LOCK = threading.Lock()
+_MAX_POOL_CONNS_PER_HOST = 12
+_BG_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="gemini_bg")
+
+SESSION_CACHE_TTL_S = 20 * 60  # 20 minutes warm SNlM0e session TTL
+MODELS_CACHE_TTL_S = 15 * 60   # 15 minutes otAQ7b model discovery TTL
+_SESSION_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_MODELS_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _checkout_connection(
+    scheme: str, host: str, port: int, timeout: int
+) -> Tuple[http.client.HTTPConnection, bool]:
+    key = (scheme, host, port)
+    with _POOL_LOCK:
+        bucket = _KEEPALIVE_POOL.get(key)
+        while bucket:
+            conn = bucket.pop()
+            if getattr(conn, "sock", None) is not None:
+                conn.timeout = timeout
+                return conn, True
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if scheme == "http":
+        return http.client.HTTPConnection(host, port, timeout=timeout), False
+    return http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX), False
+
+
+def _return_connection(
+    scheme: str,
+    host: str,
+    port: int,
+    conn: http.client.HTTPConnection,
+    resp_headers: List[Tuple[str, str]],
+) -> None:
+    conn_hdr = next(
+        (v.lower() for k, v in resp_headers if k.lower() == "connection"),
+        "",
+    )
+    if "close" in conn_hdr or getattr(conn, "sock", None) is None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
+    key = (scheme, host, port)
+    with _POOL_LOCK:
+        bucket = _KEEPALIVE_POOL.setdefault(key, [])
+        if len(bucket) < _MAX_POOL_CONNS_PER_HOST:
+            bucket.append(conn)
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _https_request_sync(
     url: str,
     method: str,
@@ -382,12 +450,11 @@ def _https_request_sync(
     elif isinstance(body, bytes):
         body_bytes = body
 
-    ssl_ctx = ssl.create_default_context()
-
     for _ in range(max_redirects + 1):
         parsed = urllib.parse.urlsplit(current_url)
+        scheme = parsed.scheme or "https"
         host = parsed.hostname or "gemini.google.com"
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        port = parsed.port or (443 if scheme == "https" else 80)
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
@@ -396,6 +463,7 @@ def _https_request_sync(
             "User-Agent": USER_AGENT,
             "Accept": "*/*",
             "Accept-Language": "en-US,en;q=0.9",
+            "Connection": "keep-alive",
         }
         if headers:
             req_headers.update(headers)
@@ -407,20 +475,29 @@ def _https_request_sync(
         if body_bytes is not None and "Content-Length" not in req_headers:
             req_headers["Content-Length"] = str(len(body_bytes))
 
-        conn: http.client.HTTPConnection
-        if parsed.scheme == "http":
-            conn = http.client.HTTPConnection(host, port, timeout=timeout)
-        else:
-            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ssl_ctx)
+        status_code = 0
+        resp_headers: List[Tuple[str, str]] = []
+        raw_data = b""
 
-        try:
-            conn.request(method, path, body=body_bytes, headers=req_headers)
-            resp = conn.getresponse()
-            status_code = resp.status
-            resp_headers = resp.getheaders()
-            raw_data = resp.read()
-        finally:
-            conn.close()
+        for attempt in (1, 2):
+            conn, was_pooled = _checkout_connection(scheme, host, port, timeout)
+            try:
+                conn.request(method, path, body=body_bytes, headers=req_headers)
+                resp = conn.getresponse()
+                status_code = resp.status
+                resp_headers = resp.getheaders()
+                raw_data = resp.read()
+                _return_connection(scheme, host, port, conn, resp_headers)
+                break
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if was_pooled and attempt == 1:
+                    # Stale keep-alive socket closed by server; immediately retry on a fresh socket
+                    continue
+                raise
 
         _merge_set_cookie_headers(jar, resp_headers)
 
@@ -857,12 +934,151 @@ def _batch_execute_sync(ctx: Dict[str, Any], rpcid: str, payload_json_str: str) 
     return body
 
 
+def _get_fingerprint(active: Dict[str, Any]) -> str:
+    fp = str(active.get("fingerprint") or "").strip()
+    if fp:
+        return fp
+    return compute_fingerprint(
+        str(active.get("secure_1psid") or ""),
+        str(active.get("auth_user") or ""),
+    )
+
+
+def _invalidate_session_cache(fingerprint: Optional[str] = None) -> None:
+    with _CACHE_LOCK:
+        if fingerprint:
+            _SESSION_CACHE.pop(fingerprint, None)
+            _MODELS_CACHE.pop(fingerprint, None)
+        else:
+            _SESSION_CACHE.clear()
+            _MODELS_CACHE.clear()
+
+
+def _get_or_init_session_sync(
+    active: Dict[str, Any], force_refresh: bool = False
+) -> Tuple[Dict[str, Any], bool]:
+    fp = _get_fingerprint(active)
+    now = time.time()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = _SESSION_CACHE.get(fp)
+            if cached is not None and (now - cached[0]) < SESSION_CACHE_TTL_S:
+                ctx = copy.deepcopy(cached[1])
+                latest_jar = _build_jar_from_active(active)
+                for k, v in latest_jar.items():
+                    if k and v:
+                        ctx["cookies"][k] = v
+                # Advance req_id monotonically in the cached entry
+                cached[1]["req_id"] = int(cached[1].get("req_id", 10_000)) + 100_000
+                return ctx, True
+
+    ctx = _init_session_sync(active)
+    with _CACHE_LOCK:
+        _SESSION_CACHE[fp] = (now, copy.deepcopy(ctx))
+    return ctx, False
+
+
+def _discover_raw_models_from_rpc_sync(
+    ctx: Dict[str, Any], fingerprint: str, strict_errors: bool = False
+) -> List[Dict[str, Any]]:
+    raw_models: List[Dict[str, Any]] = []
+    try:
+        batch_body = _batch_execute_sync(ctx, "otAQ7b", "[]")
+        account_status, raw_models = _parse_models_from_batch_exec(batch_body)
+        if account_status == 1016 and not raw_models:
+            _invalidate_session_cache(fingerprint)
+            if strict_errors:
+                raise GenerationServiceError(
+                    "Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.",
+                    status_code=401,
+                    code="AUTH_ERROR",
+                )
+        if account_status == 1060 and strict_errors:
+            raise GenerationServiceError(
+                "Gemini web access is not supported in this server location (1060).",
+                status_code=403,
+                code="LOCATION_REJECTED",
+            )
+        if raw_models:
+            with _CACHE_LOCK:
+                _MODELS_CACHE[fingerprint] = (time.time(), list(raw_models))
+    except GenerationServiceError:
+        if strict_errors:
+            raise
+    except Exception:
+        raw_models = []
+    return raw_models
+
+
+def _get_cached_or_discover_raw_models_sync(
+    ctx: Dict[str, Any],
+    fingerprint: str,
+    fast_nonblocking: bool = False,
+) -> List[Dict[str, Any]]:
+    now = time.time()
+    with _CACHE_LOCK:
+        cached = _MODELS_CACHE.get(fingerprint)
+        if cached is not None and (now - cached[0]) < MODELS_CACHE_TTL_S:
+            return list(cached[1])
+
+    if fast_nonblocking:
+        # Warm the model cache in the background while generation proceeds immediately with REAL_GEMINI_WEB_MODELS
+        _BG_EXECUTOR.submit(_discover_raw_models_from_rpc_sync, copy.deepcopy(ctx), fingerprint, False)
+        return []
+
+    return _discover_raw_models_from_rpc_sync(ctx, fingerprint, strict_errors=False)
+
+
+def _delete_chat_and_persist_bg(
+    active: Dict[str, Any],
+    ctx: Dict[str, Any],
+    cid: Optional[str],
+    fingerprint: str,
+) -> None:
+    try:
+        with _CACHE_LOCK:
+            cached = _SESSION_CACHE.get(fingerprint)
+            if cached is not None:
+                cached[1]["cookies"].update(ctx.get("cookies", {}))
+        _persist_rotated_cookies(
+            active,
+            ctx.get("cookies"),
+            detected_auth_user=str(ctx.get("auth_user") or ""),
+            force_timestamp_update=False,
+        )
+    except Exception:
+        pass
+    if cid:
+        try:
+            _batch_execute_sync(ctx, "GzXR5e", json.dumps([cid]))
+        except Exception:
+            pass
+
+
 async def reset_persistent_client() -> None:
+    _invalidate_session_cache()
     return None
 
 
-async def refresh_cookies_session() -> Dict[str, Any]:
+async def prewarm_gemini_session() -> bool:
     active = get_active_cookies()
+    if active is None:
+        return False
+
+    def _run_prewarm() -> bool:
+        try:
+            fp = _get_fingerprint(active)
+            ctx, _ = _get_or_init_session_sync(active, force_refresh=False)
+            _get_cached_or_discover_raw_models_sync(ctx, fp, fast_nonblocking=False)
+            return True
+        except Exception:
+            return False
+
+    return await asyncio.to_thread(_run_prewarm)
+
+
+async def refresh_cookies_session() -> Dict[str, Any]:
+    active = get_active_cookies(force_reload=True)
     if active is None:
         raise GenerationServiceError(
             "No Google session cookies configured to refresh.",
@@ -871,6 +1087,7 @@ async def refresh_cookies_session() -> Dict[str, Any]:
         )
 
     def _run_refresh() -> Dict[str, Any]:
+        fp = _get_fingerprint(active)
         jar = _build_jar_from_active(active)
         try:
             _https_request_sync(
@@ -896,6 +1113,8 @@ async def refresh_cookies_session() -> Dict[str, Any]:
         )
 
         ctx = _init_session_sync(updated_active)
+        with _CACHE_LOCK:
+            _SESSION_CACHE[fp] = (time.time(), copy.deepcopy(ctx))
         rotated = _persist_rotated_cookies(
             active,
             ctx["cookies"],
@@ -913,27 +1132,9 @@ async def discover_models() -> Tuple[List[Dict[str, Any]], bool]:
         return _build_public_models_from_client(None), False
 
     def _run_discover() -> Tuple[List[Dict[str, Any]], bool]:
-        ctx = _init_session_sync(active)
-        raw_models: List[Dict[str, Any]] = []
-        try:
-            batch_body = _batch_execute_sync(ctx, "otAQ7b", "[]")
-            account_status, raw_models = _parse_models_from_batch_exec(batch_body)
-            if account_status == 1016 and not raw_models:
-                raise GenerationServiceError(
-                    "Google session cookies are unauthenticated or expired (1016). Please paste fresh cookies in Cookie Admin.",
-                    status_code=401,
-                    code="AUTH_ERROR",
-                )
-            if account_status == 1060:
-                raise GenerationServiceError(
-                    "Gemini web access is not supported in this server region (1060).",
-                    status_code=403,
-                    code="LOCATION_REJECTED",
-                )
-        except GenerationServiceError:
-            raise
-        except Exception:
-            raw_models = []
+        fp = _get_fingerprint(active)
+        ctx, _ = _get_or_init_session_sync(active, force_refresh=False)
+        raw_models = _discover_raw_models_from_rpc_sync(ctx, fp, strict_errors=True)
 
         _persist_rotated_cookies(
             active,
@@ -1115,6 +1316,7 @@ def _execute_single_turn_sync(
     requested_model: str,
     thinking_mode: Optional[Union[str, bool]] = None,
     extended_thinking: Optional[bool] = None,
+    force_fresh_session: bool = False,
 ) -> Dict[str, Any]:
     active = get_active_cookies()
     if active is None:
@@ -1124,27 +1326,11 @@ def _execute_single_turn_sync(
             code="COOKIES_MISSING",
         )
 
-    ctx = _init_session_sync(active)
-    raw_models: List[Dict[str, Any]] = []
-    try:
-        batch_body = _batch_execute_sync(ctx, "otAQ7b", "[]")
-        account_status, raw_models = _parse_models_from_batch_exec(batch_body)
-        if account_status == 1016 and not raw_models:
-            raise GenerationServiceError(
-                "Google session cookies are unauthenticated or expired (1016). Please update them in Cookie Admin.",
-                status_code=401,
-                code="AUTH_ERROR",
-            )
-        if account_status == 1060:
-            raise GenerationServiceError(
-                "Gemini web access is not supported in this server location (1060).",
-                status_code=403,
-                code="LOCATION_REJECTED",
-            )
-    except GenerationServiceError:
-        raise
-    except Exception:
-        raw_models = []
+    fp = _get_fingerprint(active)
+    ctx, was_cached_session = _get_or_init_session_sync(active, force_refresh=force_fresh_session)
+
+    # Use cached otAQ7b models if warm; if cold, warm in background and route immediately with REAL_GEMINI_WEB_MODELS
+    raw_models = _get_cached_or_discover_raw_models_sync(ctx, fp, fast_nonblocking=True)
 
     selected, model_label, thinking_flag, resolved_mode = _select_target_model(
         raw_models, requested_model, thinking_mode, extended_thinking
@@ -1152,7 +1338,11 @@ def _execute_single_turn_sync(
 
     req_file_data: Optional[List[Any]] = None
     if file_paths:
-        uploaded = [_upload_image_sync(ctx, p) for p in file_paths]
+        if len(file_paths) == 1:
+            uploaded = [_upload_image_sync(ctx, file_paths[0])]
+        else:
+            futures = [_BG_EXECUTOR.submit(_upload_image_sync, ctx, p) for p in file_paths]
+            uploaded = [f.result() for f in futures]
         req_file_data = [[[url], fname] for url, fname in uploaded]
 
     cid: Optional[str] = None
@@ -1229,6 +1419,17 @@ def _execute_single_turn_sync(
             body=form_body,
             timeout=90,
         )
+
+        if status_code in (401, 403) and was_cached_session and not force_fresh_session:
+            _invalidate_session_cache(fp)
+            return _execute_single_turn_sync(
+                prompt,
+                file_paths,
+                requested_model,
+                thinking_mode,
+                extended_thinking,
+                force_fresh_session=True,
+            )
 
         if status_code == 429:
             raise GenerationServiceError(
@@ -1354,18 +1555,22 @@ def _execute_single_turn_sync(
                     final_thoughts = cleaned_thoughts
 
         if not final_text:
+            if was_cached_session and not force_fresh_session:
+                _invalidate_session_cache(fp)
+                return _execute_single_turn_sync(
+                    prompt,
+                    file_paths,
+                    requested_model,
+                    thinking_mode,
+                    extended_thinking,
+                    force_fresh_session=True,
+                )
             raise GenerationServiceError(
                 "Gemini returned an empty response. Your cookies may need refreshing in Cookie Admin.",
                 status_code=502,
                 code="EMPTY_RESPONSE",
             )
 
-        _persist_rotated_cookies(
-            active,
-            ctx["cookies"],
-            detected_auth_user=str(ctx.get("auth_user") or ""),
-            force_timestamp_update=False,
-        )
         return {
             "text": final_text,
             "thoughts": final_thoughts,
@@ -1374,11 +1579,11 @@ def _execute_single_turn_sync(
             "thinking_enabled": thinking_flag,
         }
     finally:
-        if cid:
-            try:
-                _batch_execute_sync(ctx, "GzXR5e", json.dumps([cid]))
-            except Exception:
-                pass
+        # Dispatch temporary conversation deletion (GzXR5e) and rotated cookie persistence in background
+        if os.getenv("VERCEL"):
+            _delete_chat_and_persist_bg(active, ctx, cid, fp)
+        else:
+            _BG_EXECUTOR.submit(_delete_chat_and_persist_bg, active, copy.deepcopy(ctx), cid, fp)
 
 
 def _max_retries() -> int:

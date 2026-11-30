@@ -18,7 +18,11 @@ for _p in (_PROJECT_ROOT, _API_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -51,6 +55,7 @@ try:
         _build_public_models_from_client,
         discover_models,
         normalize_thinking_mode,
+        prewarm_gemini_session,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
@@ -82,6 +87,7 @@ except ImportError:
         _build_public_models_from_client,
         discover_models,
         normalize_thinking_mode,
+        prewarm_gemini_session,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
@@ -129,6 +135,12 @@ app.add_middleware(
 
 # NID/BRN identity check (no-auth endpoints, usage-counted OCR).
 register_identity_routes(app)
+
+
+@app.on_event("startup")
+async def _startup_prewarm() -> None:
+    if not os.getenv("VERCEL"):
+        asyncio.create_task(prewarm_gemini_session())
 
 
 class LoginRequest(BaseModel):
