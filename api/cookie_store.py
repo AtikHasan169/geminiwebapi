@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -6,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +35,11 @@ _MONGO_USAGE_DOC_ID = "gateway_usage_state"
 _MONGO_USAGE_COLLECTION = "usage_limits"
 
 DEFAULT_MODEL_LIMITS: Dict[str, Dict[str, int]] = {
+    "gemini-3.6-flash": {"rpmLimit": 30, "rpdLimit": 500},
+    "gemini-3.5-flash-lite": {"rpmLimit": 60, "rpdLimit": 1000},
+    "gemini-4-hydrogen": {"rpmLimit": 30, "rpdLimit": 500},
+    "gemini-4-neon": {"rpmLimit": 15, "rpdLimit": 150},
+    "gemini-4-carbon": {"rpmLimit": 10, "rpdLimit": 100},
     "gemini-2.5-flash": {"rpmLimit": 30, "rpdLimit": 500},
     "gemini-2.5-pro": {"rpmLimit": 15, "rpdLimit": 150},
     "gemini-2.5-flash-thinking": {"rpmLimit": 15, "rpdLimit": 200},
@@ -76,7 +83,7 @@ def _clean_env_value(raw: Optional[str]) -> str:
 
 
 def get_mongo_uri() -> str:
-    for key in ("MONGODB_URI", "MONGO_URI", "MONGODB_URL"):
+    for key in ("MONGODB_URI", "MONGO_URL", "MONGO_URI", "MONGODB_URL"):
         val = _clean_env_value(os.getenv(key, ""))
         if val:
             return val
@@ -245,13 +252,23 @@ def compute_fingerprint(psid: str, auth_user: str = "") -> str:
 
 
 def _get_store_path() -> Path:
-    raw = os.getenv("COOKIE_STORE_PATH", "/tmp/gemini_cookie_store.enc").strip()
-    return Path(raw or "/tmp/gemini_cookie_store.enc")
+    raw = os.getenv("COOKIE_STORE_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    railway_vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if railway_vol:
+        return Path(railway_vol) / "gemini_cookie_store.enc"
+    return Path("/tmp/gemini_cookie_store.enc")
 
 
 def _get_usage_store_path() -> Path:
-    raw = os.getenv("USAGE_STORE_PATH", "/tmp/gemini_usage_store.json").strip()
-    return Path(raw or "/tmp/gemini_usage_store.json")
+    raw = os.getenv("USAGE_STORE_PATH", "").strip()
+    if raw:
+        return Path(raw)
+    railway_vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if railway_vol:
+        return Path(railway_vol) / "gemini_usage_store.json"
+    return Path("/tmp/gemini_usage_store.json")
 
 
 def _get_secret_material() -> str:
@@ -289,7 +306,9 @@ def _encrypt_bytes(plaintext: bytes) -> bytes:
 def _decrypt_bytes(token: bytes) -> bytes:
     key = _derive_key_bytes()
     if token.startswith(b"STD1:"):
-        raw = base64.urlsafe_b64decode(token[5:])
+        raw_b64 = token[5:].strip()
+        raw_b64 += b"=" * (-len(raw_b64) % 4)
+        raw = base64.urlsafe_b64decode(raw_b64)
         if len(raw) < 48:
             raise ValueError("Corrupted cookie store payload.")
         nonce, mac, cipher = raw[:16], raw[16:48], raw[48:]
@@ -544,18 +563,30 @@ def _get_env_auth_user() -> str:
     return ""
 
 
-def get_active_cookies() -> Optional[Dict[str, Any]]:
-    global _memory_store, _memory_backend
-    if _memory_store is None:
+_memory_store_loaded_at: float = 0.0
+_MONGO_COOKIE_SYNC_TTL_S: float = 15.0
+
+
+def get_active_cookies(force_reload: bool = False) -> Optional[Dict[str, Any]]:
+    global _memory_store, _memory_backend, _memory_store_loaded_at
+    now = time.time()
+    should_sync_mongo = (
+        force_reload
+        or _memory_store is None
+        or (bool(get_mongo_uri()) and (now - _memory_store_loaded_at) >= _MONGO_COOKIE_SYNC_TTL_S)
+    )
+    if should_sync_mongo:
         mongo_record = _load_from_mongo()
         if mongo_record is not None:
             _memory_store = mongo_record
             _memory_backend = "mongodb"
-        else:
+            _memory_store_loaded_at = now
+        elif _memory_store is None:
             disk_record = _load_from_disk()
             if disk_record is not None:
                 _memory_store = disk_record
                 _memory_backend = "file"
+                _memory_store_loaded_at = now
 
     if _memory_store is not None:
         return {
@@ -799,39 +830,59 @@ def _load_usage_state() -> Dict[str, Any]:
     return _usage_memory_state
 
 
+_usage_persist_lock = threading.Lock()
+
+
 def _persist_usage_state(state: Dict[str, Any]) -> str:
     global _usage_memory_state, _usage_storage_backend, _last_mongo_connected, _last_mongo_error
     _usage_memory_state = state
     saved_mongo = False
-    coll = _get_mongo_usage_collection()
-    if coll is not None:
+    with _usage_persist_lock:
+        coll = _get_mongo_usage_collection()
+        if coll is not None:
+            try:
+                coll.update_one(
+                    {"_id": _MONGO_USAGE_DOC_ID},
+                    {
+                        "$set": {
+                            "state": state,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    },
+                    upsert=True,
+                )
+                saved_mongo = True
+                _last_mongo_connected = True
+                _last_mongo_error = None
+            except Exception as exc:
+                _last_mongo_connected = False
+                _last_mongo_error = str(exc)[:180]
+
         try:
-            coll.update_one(
-                {"_id": _MONGO_USAGE_DOC_ID},
-                {
-                    "$set": {
-                        "state": state,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                    }
-                },
-                upsert=True,
-            )
-            saved_mongo = True
-            _last_mongo_connected = True
-            _last_mongo_error = None
-        except Exception as exc:
-            _last_mongo_connected = False
-            _last_mongo_error = str(exc)[:180]
+            path = _get_usage_store_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(state), encoding="utf-8")
+        except OSError:
+            pass
 
-    try:
-        path = _get_usage_store_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state), encoding="utf-8")
-    except OSError:
-        pass
+        _usage_storage_backend = "mongodb" if saved_mongo else "file"
+        return _usage_storage_backend
 
-    _usage_storage_backend = "mongodb" if saved_mongo else "file"
-    return _usage_storage_backend
+
+def _persist_usage_state_background(state: Dict[str, Any]) -> None:
+    global _usage_memory_state
+    _usage_memory_state = state
+    snapshot_copy = copy.deepcopy(state)
+    if os.getenv("VERCEL"):
+        # On Vercel serverless, flush before invocation freezes
+        _persist_usage_state(snapshot_copy)
+    else:
+        # On Railway / persistent containers, flush in background thread for 0ms latency
+        threading.Thread(
+            target=_persist_usage_state,
+            args=(snapshot_copy,),
+            daemon=True,
+        ).start()
 
 
 def _ensure_model_entry(state: Dict[str, Any], model_id: str) -> Tuple[Dict[str, Any], Dict[str, int]]:

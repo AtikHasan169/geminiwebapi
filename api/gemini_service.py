@@ -5,7 +5,6 @@ import hashlib
 import http.client
 import json
 import os
-import queue
 import random
 import re
 import select
@@ -16,7 +15,7 @@ import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 _API_DIR = str(Path(__file__).resolve().parent)
 _ROOT_DIR = str(Path(__file__).resolve().parent.parent)
@@ -50,7 +49,7 @@ DEFAULT_METADATA = ["", "", "", None, None, None, None, None, None, ""]
 MODEL_HEADER_KEY = "x-goog-ext-525001261-jspb"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 
 _CITE_START_RE = re.compile(r"\[cite_start\]\s*")
@@ -66,37 +65,37 @@ THINKING_MODES_CATALOG: List[Dict[str, Any]] = [
     {
         "id": "off",
         "label": "Off (Direct Fast)",
-        "description": "Disables extended reasoning (upstream flag 1) for lowest latency.",
+        "description": "Low/off reasoning effort (upstream wire level 1) for lowest latency.",
         "upstreamFlag": 1,
     },
     {
         "id": "auto",
         "label": "Auto (Model Native)",
-        "description": "Uses each model's native Gemini Web reasoning mode (flag 2 for Thinking/Pro, flag 1 for Flash).",
+        "description": "Uses each model's native Gemini Web reasoning mode (level 2 for Thinking/Pro, level 1 for Flash).",
         "upstreamFlag": 2,
     },
     {
         "id": "minimal",
         "label": "Minimal (Quick Check)",
-        "description": "Activates upstream Gemini Web reasoning (flag 2) with concise verification.",
-        "upstreamFlag": 2,
+        "description": "Uses fast reasoning effort (upstream wire level 1) with concise verification.",
+        "upstreamFlag": 1,
     },
     {
         "id": "low",
         "label": "Low (Fast Thinking)",
-        "description": "Activates upstream Gemini Web Flash-Thinking reasoning trace (flag 2).",
-        "upstreamFlag": 2,
+        "description": "Maps to ntthanh2603 low effort (upstream wire level 1).",
+        "upstreamFlag": 1,
     },
     {
         "id": "medium",
         "label": "Medium (Standard Thinking)",
-        "description": "Activates upstream multi-step reasoning trace (flag 2) on the target model.",
-        "upstreamFlag": 2,
+        "description": "Maps to ntthanh2603 medium effort (upstream wire level 4).",
+        "upstreamFlag": 4,
     },
     {
         "id": "high",
         "label": "High (Deep Think)",
-        "description": "Activates maximum upstream Gemini Web reasoning depth (flag 2) and full thought trace extraction.",
+        "description": "Maps to ntthanh2603 high effort (upstream wire level 2) with full thought summary extraction.",
         "upstreamFlag": 2,
     },
 ]
@@ -106,7 +105,7 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
         "modelId": "fbb127bbb056c959",
         "modelName": "gemini-3.6-flash",
         "displayName": "Gemini 3.6 Flash",
-        "description": "Balanced default multimodal Flash model on Gemini Web (zexadev Nov 2026 upstream ID fbb127bbb056c959, mode #1).",
+        "description": "Fallback Flash model profile (live otAQ7b account models take priority when cookies are connected).",
         "capacity": 1,
         "capacityField": 12,
         "modelNumber": 1,
@@ -115,14 +114,21 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
             "fbb127bbb056c959",
             "gemini-3.6-flash",
             "3.6-flash",
-            # NOTE: "gemini-2.5-flash" / "2.5-flash" are intentionally
-            # NOT here — they live on the compat entry below. The
-            # selector takes the first match, so listing them here
-            # shadowed the compat entry and every 2.5-flash pick
-            # answered as gemini-3.6-flash.
             "flash",
             "gemini-flash",
         ],
+        "liveDiscovered": False,
+    },
+    {
+        "modelId": "fbb127bbb056c959",
+        "modelName": "gemini-auto",
+        "displayName": "Gemini Auto",
+        "description": "Adaptive Gemini Web router (fast direct mode by default; uses account Auto model when available via otAQ7b).",
+        "capacity": 1,
+        "capacityField": 12,
+        "modelNumber": 1,
+        "isAvailable": True,
+        "aliases": ["gemini-auto", "auto", "default"],
         "liveDiscovered": False,
     },
     {
@@ -162,11 +168,6 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
             "3.8-flash",
             "gemini-3.7-flash",
             "3.7-flash",
-            # NOTE: "gemini-3.0-flash" / "3.0-flash" / "gemini-3-flash"
-            # live only on the compat entry below (same first-match
-            # shadowing reason as gemini-2.5-flash above).
-            "gemini-2.5-flash-thinking",
-            "2.5-flash-thinking",
             "thinking",
             "gemini-thinking",
         ],
@@ -188,8 +189,6 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
             "neon",
             "gemini-3.1-pro",
             "3.1-pro",
-            # NOTE: "gemini-2.5-pro" / "2.5-pro" live only on the
-            # compat entry below (first-match shadowing).
             "pro",
             "gemini-pro",
             "gemini-3.0-flash-thinking",
@@ -215,8 +214,6 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
             "gemini-4-argon",
             "4-argon",
             "argon",
-            # NOTE: "gemini-3.0-pro" / "3.0-pro" / "gemini-3-pro" live
-            # only on the compat entry below (first-match shadowing).
             "gemini-deep-research",
             "deep-research",
         ],
@@ -277,9 +274,8 @@ REAL_GEMINI_WEB_MODELS: List[Dict[str, Any]] = [
         # Hydrogen's hex, not 3.6-flash's). Generation uses
         # fast_nonblocking discovery, which returns [] on a cold
         # models cache, so without these entries an unmatched ID
-        # silently fell back to the first catalog entry
-        # (gemini-3.6-flash). If Google ever rotates these hexes, the
-        # pins need updating to the new upstreamModelId values.
+        # silently fell back to the first catalog entry. If Google
+        # ever rotates these hexes, the pins need updating.
         "modelId": "56fdd199312815e2",
         "modelName": "gemini-everyday-help",
         "displayName": "Everyday help",
@@ -448,6 +444,29 @@ def _build_public_models_from_client(
                     or f"Live Google account model (upstream ID {model_id}, mode #{model_number}).",
                 }
             )
+
+    if result:
+        if "gemini-auto" not in seen_names:
+            primary = result[0]
+            result.append(
+                {
+                    "id": "gemini-auto",
+                    "displayName": "Gemini Auto (Fast Router)",
+                    "category": "other",
+                    "supportsThinking": True,
+                    "thinkingModes": ALL_THINKING_MODES,
+                    "defaultThinkingMode": "off",
+                    "upstreamModelId": primary["upstreamModelId"],
+                    "modelNumber": primary["modelNumber"],
+                    "liveDiscovered": primary["liveDiscovered"],
+                    "supportsVision": True,
+                    "protocols": ALL_PROTOCOLS,
+                    "isAvailable": primary["isAvailable"],
+                    "isAlias": True,
+                    "description": f"Routes automatically via {primary['displayName']} (fast direct mode unless deeper thinking is requested).",
+                }
+            )
+        return result
 
     for cat_m in REAL_GEMINI_WEB_MODELS:
         model_name = str(cat_m["modelName"])
@@ -631,32 +650,37 @@ def _https_request_sync(
         resp_headers: List[Tuple[str, str]] = []
         raw_data = b""
 
-        for attempt in (1, 2):
-            conn, was_pooled = _checkout_connection(scheme, host, port, timeout)
-            attempt_started = time.time()
+        conn, reused = _checkout_connection(scheme, host, port, timeout)
+        returned = False
+        try:
             try:
                 conn.request(method, path, body=body_bytes, headers=req_headers)
                 resp = conn.getresponse()
-                status_code = resp.status
-                resp_headers = resp.getheaders()
-                raw_data = resp.read()
-                _return_connection(scheme, host, port, conn, resp_headers)
-                break
-            except Exception as exc:
+            except (http.client.HTTPException, OSError):
                 try:
                     conn.close()
                 except Exception:
                     pass
-                elapsed = time.time() - attempt_started
-                if (
-                    was_pooled
-                    and attempt == 1
-                    and elapsed < 5.0
-                    and not isinstance(exc, TimeoutError)
-                ):
-                    # Stale keep-alive socket closed by server; immediately retry on a fresh socket
-                    continue
-                raise
+                if not reused:
+                    raise
+                conn = (
+                    http.client.HTTPConnection(host, port, timeout=timeout)
+                    if scheme == "http"
+                    else http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
+                )
+                conn.request(method, path, body=body_bytes, headers=req_headers)
+                resp = conn.getresponse()
+            status_code = resp.status
+            resp_headers = resp.getheaders()
+            raw_data = resp.read()
+            _return_connection(scheme, host, port, conn, resp_headers)
+            returned = True
+        finally:
+            if not returned:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         _merge_set_cookie_headers(jar, resp_headers)
 
@@ -695,8 +719,15 @@ def _build_jar_from_active(active: Dict[str, Any]) -> Dict[str, str]:
 
 
 GEMINI_UPLOAD_AUTH = "Basic c2F2ZXM6cyNMdGhlNmxzd2F2b0RsN3J1d1U="
-UPLOAD_HOST_CLIENTS6 = "https://push.clients6.google.com/upload/"
-UPLOAD_HOST_FALLBACK = "https://content-push.googleapis.com/upload"
+UPLOAD_ENDPOINT_PRIMARY = "https://content-push.googleapis.com/upload"
+DEFAULT_ERROR_REPLIES = (
+    "I seem to be encountering an error. Can I try something else for you?",
+    "I encountered an error doing what you asked. Could you try again?",
+    "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+    "Something went wrong. Please try again.",
+    "Sorry, something went wrong. Please try your request again.",
+    "Something went wrong.",
+)
 
 
 def _is_temporary_chat_enabled() -> bool:
@@ -704,18 +735,28 @@ def _is_temporary_chat_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
-def _make_sapisid_hash(jar: Dict[str, str]) -> Optional[str]:
-    sapisid = (
-        jar.get("SAPISID")
-        or jar.get("__Secure-3PAPISID")
-        or jar.get("__Secure-1PAPISID")
-        or ""
-    ).strip()
-    if not sapisid:
-        return None
-    ts = int(time.time())
-    digest = hashlib.sha1(f"{ts} {sapisid} https://gemini.google.com".encode("utf-8")).hexdigest()
-    return f"SAPISIDHASH {ts}_{digest}"
+def _get_first_response_timeout_s(extended_thinking: bool) -> float:
+    raw = os.getenv("GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 35.0 if extended_thinking else 20.0
+
+
+def _get_stream_idle_timeout_s() -> float:
+    raw = os.getenv("GEMINI_STREAM_IDLE_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 15.0
 
 
 def _extract_snlm0e(html: str) -> Optional[str]:
@@ -737,16 +778,22 @@ def _init_session_sync(active: Dict[str, Any]) -> Dict[str, Any]:
 
     auth_user = sanitize_auth_user(str(active.get("auth_user") or ""))
     nav_headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Upgrade-Insecure-Requests": "1",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Cache-Control": "max-age=0",
+        "Origin": "https://gemini.google.com",
+        "Referer": "https://gemini.google.com/",
+        "X-Same-Domain": "1",
     }
+
+    if "NID" not in jar:
+        try:
+            _https_request_sync("https://www.google.com/", "GET", jar, headers=nav_headers, timeout=12)
+        except Exception:
+            pass
 
     def fetch_app_page(slot: str) -> Tuple[int, str, str]:
         prefix = f"/u/{slot}" if slot else ""
-        url = f"https://gemini.google.com{prefix}/app"
+        url = f"https://gemini.google.com{prefix}/app?hl=en"
         status_code, _, body, final_url = _https_request_sync(
             url, "GET", jar, headers=nav_headers, timeout=25
         )
@@ -762,33 +809,7 @@ def _init_session_sync(active: Dict[str, Any]) -> Dict[str, Any]:
 
     access_token = _extract_snlm0e(body)
 
-    if not access_token:
-        try:
-            # zexadev/gemini-web2api-go (rotate.go): only send __Secure-1PSID and __Secure-1PSIDTS
-            # to RotateCookies to avoid HTTP 401 on large cookie jars, then merge rotated cookies back.
-            rotate_jar = {
-                k: jar[k]
-                for k in ("__Secure-1PSID", "__Secure-1PSIDTS")
-                if jar.get(k)
-            }
-            _https_request_sync(
-                "https://accounts.google.com/RotateCookies",
-                "POST",
-                rotate_jar,
-                headers={
-                    "Content-Type": "application/json",
-                    "Origin": "https://accounts.google.com",
-                },
-                body='[000,"-0000000000000000000"]',
-                timeout=15,
-            )
-            jar.update(rotate_jar)
-        except Exception:
-            pass
-
-        status_code, body, final_url = fetch_app_page(auth_user)
-        access_token = _extract_snlm0e(body)
-
+    # Probe multi-account slots (/u/0, /u/1, /u/2) BEFORE any fallback
     if not access_token and not auth_user:
         for candidate_slot in ("0", "1", "2"):
             try:
@@ -802,6 +823,14 @@ def _init_session_sync(active: Dict[str, Any]) -> Dict[str, Any]:
                     break
             except Exception:
                 continue
+
+    if not access_token:
+        try:
+            _https_request_sync("https://gemini.google.com/?hl=en", "GET", jar, headers=nav_headers, timeout=15)
+        except Exception:
+            pass
+        status_code, body, final_url = fetch_app_page(auth_user)
+        access_token = _extract_snlm0e(body)
 
     if not access_token:
         raise GenerationServiceError(
@@ -1292,37 +1321,8 @@ async def refresh_cookies_session() -> Dict[str, Any]:
 
     def _run_refresh() -> Dict[str, Any]:
         fp = _get_fingerprint(active)
-        jar = _build_jar_from_active(active)
-        try:
-            rotate_jar = {
-                k: jar[k]
-                for k in ("__Secure-1PSID", "__Secure-1PSIDTS")
-                if jar.get(k)
-            }
-            _https_request_sync(
-                "https://accounts.google.com/RotateCookies",
-                "POST",
-                rotate_jar,
-                headers={
-                    "Content-Type": "application/json",
-                    "Origin": "https://accounts.google.com",
-                },
-                body='[000,"-0000000000000000000"]',
-                timeout=15,
-            )
-            jar.update(rotate_jar)
-        except Exception:
-            pass
-
-        updated_active = dict(active)
-        if active.get("mode") == "header":
-            updated_active["cookie_header"] = format_cookie_header(jar)
-        updated_active["secure_1psid"] = jar.get("__Secure-1PSID") or active.get("secure_1psid", "")
-        updated_active["secure_1psidts"] = jar.get("__Secure-1PSIDTS") or active.get(
-            "secure_1psidts", ""
-        )
-
-        ctx = _init_session_sync(updated_active)
+        # ntthanh2603 refreshSessionHealth pattern: validate /app (SNlM0e) first without forcing RotateCookies
+        ctx = _init_session_sync(active)
         with _CACHE_LOCK:
             _SESSION_CACHE[fp] = (time.time(), copy.deepcopy(ctx))
         rotated = _persist_rotated_cookies(
@@ -1364,12 +1364,15 @@ async def discover_models() -> Tuple[List[Dict[str, Any]], bool]:
 
 
 def _merge_candidate_pool(live_models: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    # Prioritize curated zexadev Nov 2026 models first so stale/misnumbered otAQ7b entries
-    # never override live hex IDs and mode numbers.
-    pool: List[Dict[str, Any]] = [dict(cat) for cat in REAL_GEMINI_WEB_MODELS]
+    # Static catalog first, so canonical names resolve to the curated
+    # entries (correct label AND wire params); live otAQ7b models are
+    # appended only when both their id and name are unseen. A live-only
+    # pool made canonical requests fall back to candidates[0]
+    # (gemini-auto) whenever discovery succeeded.
+    pool: List[Dict[str, Any]] = [dict(m) for m in REAL_GEMINI_WEB_MODELS]
     seen_ids = {str(m.get("modelId") or "").lower() for m in pool}
     seen_names = {str(m.get("modelName") or "").lower() for m in pool}
-    for live in live_models:
+    for live in live_models or []:
         lid = str(live.get("modelId") or "").lower()
         lname = str(live.get("modelName") or "").lower()
         if lid and lid not in seen_ids and lname not in seen_names:
@@ -1379,38 +1382,57 @@ def _merge_candidate_pool(live_models: List[Dict[str, Any]]) -> List[Dict[str, A
     return pool
 
 
+def _resolve_wire_thinking_level(mode: str, is_naturally_thinking: bool, lookup: str) -> int:
+    if mode in {"off", "low", "minimal"}:
+        return 1
+    if mode == "medium":
+        return 4
+    if mode == "high":
+        return 2
+    return 2 if (is_naturally_thinking or "thinking" in lookup) else 1
+
+
 def _select_target_model(
     live_models: List[Dict[str, Any]],
     requested_model: str,
     thinking_mode_input: Optional[Union[str, bool]] = None,
     legacy_thinking_flag: Optional[bool] = None,
-) -> Tuple[Dict[str, Any], str, bool, str]:
+) -> Tuple[Dict[str, Any], str, bool, str, int]:
     pool = _merge_candidate_pool(live_models)
     available = [m for m in pool if m.get("isAvailable", True)]
     candidates = available if available else pool
 
     req_raw = (requested_model or "").strip().lower()
+    lookup = "gemini-pro" if req_raw == "gemini-advanced" else req_raw
     resolved_mode = normalize_thinking_mode(thinking_mode_input, legacy_thinking_flag)
 
     matched: Optional[Dict[str, Any]] = None
-    if not req_raw or req_raw in {"default", "auto", "gemini-auto"}:
-        matched = candidates[0] if candidates else None
+    if not lookup or lookup in {"default", "auto", "gemini-auto"}:
+        matched = next(
+            (m for m in candidates if str(m.get("modelName") or "").lower() == "gemini-auto"),
+            candidates[0] if candidates else None,
+        )
     else:
         for m in candidates:
             m_name = str(m.get("modelName") or "").lower()
             m_id = str(m.get("modelId") or "").lower()
-            aliases = [str(a).lower() for a in m.get("aliases", [])]
-            if req_raw in {m_name, m_id} or req_raw in aliases:
+            if lookup in {m_name, m_id}:
                 matched = m
                 break
+        if matched is None:
+            for m in candidates:
+                aliases = [str(a).lower() for a in m.get("aliases", [])]
+                if lookup in aliases:
+                    matched = m
+                    break
 
         if matched is None:
-            norm = req_raw[:-9] if req_raw.endswith("-thinking") else req_raw
+            norm = lookup[:-9] if lookup.endswith("-thinking") else lookup
             for m in candidates:
                 m_name = str(m.get("modelName") or "").lower()
                 aliases = [str(a).lower() for a in m.get("aliases", [])]
                 hay = f"{m_name} {m.get('displayName', '')}".lower()
-                if m_name == norm or norm in aliases or req_raw in hay:
+                if m_name == norm or norm in aliases or lookup in hay:
                     matched = m
                     break
             if matched is None:
@@ -1419,34 +1441,67 @@ def _select_target_model(
                         matched = m
                         break
 
+        if matched is None:
+            if "lite" in lookup:
+                matched = next(
+                    (m for m in candidates if "lite" in f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()),
+                    None,
+                )
+            elif any(k in lookup for k in ("pro", "neon", "carbon", "argon")):
+                matched = next(
+                    (
+                        m
+                        for m in candidates
+                        if _classify_category(f"{m.get('modelName', '')} {m.get('displayName', '')}") in {"pro", "research"}
+                    ),
+                    None,
+                )
+            elif "thinking" in lookup:
+                matched = next(
+                    (
+                        m
+                        for m in candidates
+                        if _classify_category(f"{m.get('modelName', '')} {m.get('displayName', '')}") in {"thinking", "pro"}
+                    ),
+                    None,
+                )
+            elif "flash" in lookup or "hydrogen" in lookup:
+                matched = next(
+                    (
+                        m
+                        for m in candidates
+                        if _classify_category(f"{m.get('modelName', '')} {m.get('displayName', '')}") == "flash"
+                    ),
+                    candidates[0] if candidates else None,
+                )
+
     selected = matched or (candidates[0] if candidates else dict(REAL_GEMINI_WEB_MODELS[0]))
     hay = f"{selected.get('modelName', '')} {selected.get('displayName', '')}".lower()
+    is_auto_model = "auto" in hay
     is_flash_without_thinking = "flash" in hay and "thinking" not in hay
-    is_naturally_thinking = not is_flash_without_thinking and (
-        "thinking" in hay
-        or "pro" in hay
-        or "research" in hay
-        or int(selected.get("modelNumber") or 1) >= 2
+    is_naturally_thinking = (
+        not is_flash_without_thinking
+        and not is_auto_model
+        and (
+            "thinking" in hay
+            or "reasoning" in hay
+            or "pro" in hay
+            or "neon" in hay
+            or "research" in hay
+            or "carbon" in hay
+            or "argon" in hay
+        )
     )
 
-    extended_thinking = False
-    if resolved_mode == "off":
-        extended_thinking = False
-    elif resolved_mode == "auto":
-        extended_thinking = is_naturally_thinking or ("thinking" in req_raw)
-    elif resolved_mode in {"minimal", "low"}:
-        extended_thinking = True
-        if not req_raw or req_raw in {"auto", "gemini-auto"}:
+    if resolved_mode in {"minimal", "low"}:
+        if not lookup or lookup in {"auto", "gemini-auto"}:
             for m in candidates:
                 h = f"{m.get('modelName', '')} {m.get('displayName', '')}".lower()
                 if "flash" in h and "thinking" in h:
                     selected = m
                     break
-    elif resolved_mode == "medium":
-        extended_thinking = True
     elif resolved_mode == "high":
-        extended_thinking = True
-        if not req_raw or req_raw in {"auto", "gemini-auto", "thinking", "gemini-thinking"}:
+        if not lookup or lookup in {"auto", "gemini-auto", "thinking", "gemini-thinking"}:
             deep_match = next(
                 (
                     m
@@ -1465,7 +1520,16 @@ def _select_target_model(
             if deep_match is not None:
                 selected = deep_match
 
-    return selected, str(selected.get("modelName") or "gemini-2.5-flash"), extended_thinking, resolved_mode
+    think_wire = _resolve_wire_thinking_level(resolved_mode, is_naturally_thinking, lookup)
+    extended_thinking = think_wire != 1
+
+    return (
+        selected,
+        str(selected.get("modelName") or "gemini-2.5-flash"),
+        extended_thinking,
+        resolved_mode,
+        think_wire,
+    )
 
 
 def _build_model_header(
@@ -1474,11 +1538,6 @@ def _build_model_header(
     extended_thinking: bool,
     think_wire_override: Optional[int] = None,
 ) -> Dict[str, str]:
-    # zexadev/gemini-web2api-go (gemini.go line 535):
-    # Fixed 17-element JSPB array where array index N maps strictly to Protobuf field N+1.
-    # Index 4 = hexID, Index 11 = 1 (always fixed), Index 14 = mode, Index 15 = thinkWire,
-    # Index 16 = fresh per-request UUID.
-    _ = client_session_id
     model_num = int(model.get("modelNumber", 1) or 1)
     model_id = str(model.get("modelId", "") or "")
     think_wire = (
@@ -1486,30 +1545,34 @@ def _build_model_header(
         if think_wire_override is not None
         else (2 if extended_thinking else 1)
     )
-    header_arr = [
-        1,
-        None,
-        None,
-        None,
-        model_id,
-        None,
-        None,
-        0,
-        [4, 5, 6, 8],
-        None,
-        None,
-        1,
-        None,
-        None,
-        model_num,
-        think_wire,
-        str(uuid.uuid4()),
-    ]
+    raw_cap_field = int(model.get("capacityField", 12) or 12)
+    cap_field = 13 if raw_cap_field == 13 else 12
+    cap_val = int(model.get("capacity", 1) or 1)
+    offset = cap_field - 12
+    header_arr: List[Any] = [None] * (17 + offset)
+    header_arr[0] = 1
+    header_arr[4] = model_id
+    header_arr[7] = 0
+    header_arr[8] = [4, 5, 6, 8]
+    # CapacityField is a one-based protocol field number (12 or 13).
+    header_arr[cap_field - 1] = cap_val
+    header_arr[14 + offset] = model_num
+    header_arr[15 + offset] = think_wire
+    header_arr[16 + offset] = client_session_id or str(uuid.uuid4()).upper()
     return {
         MODEL_HEADER_KEY: json.dumps(header_arr, separators=(",", ":")),
         "x-goog-ext-73010989-jspb": "[0]",
         "x-goog-ext-73010990-jspb": "[0,0,0]",
     }
+
+
+def _validate_upload_url(raw_url: str, endpoint: str) -> bool:
+    try:
+        u = urllib.parse.urlsplit(raw_url)
+        base = urllib.parse.urlsplit(endpoint)
+        return u.scheme == "https" and (u.hostname or "").lower() == (base.hostname or "").lower()
+    except Exception:
+        return False
 
 
 def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str, str]:
@@ -1523,61 +1586,44 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str, 
     raw_bytes = file_path.read_bytes()
     size_str = str(len(raw_bytes))
     push_id = str(ctx.get("push_id") or DEFAULT_PUSH_ID)
-    pctx = str(ctx.get("pctx") or "").strip()
-    auth_user = str(ctx.get("auth_user") or "").strip()
     jar = ctx.get("cookies") if isinstance(ctx.get("cookies"), dict) else {}
-
-    # zexadev/gemini-web2api-go (upload.go):
-    # push.clients6.google.com/upload/ requires ?authuser=N when using multi-account slot N,
-    # otherwise the uploaded file is bound to account 0 and rejected with error 1100 in StreamGenerate.
-    clients6_start_url = (
-        f"{UPLOAD_HOST_CLIENTS6}?authuser={auth_user}"
-        if auth_user and auth_user != "0"
-        else UPLOAD_HOST_CLIENTS6
+    # Bind the upload to the session's account slot: without this the
+    # file lands on the default account (slot 0) while StreamGenerate
+    # runs under /u/{auth_user}, so the file is invisible to the
+    # generation session and Google hangs instead of erroring.
+    auth_user = str(ctx.get("auth_user") or "").strip()
+    start_url = UPLOAD_ENDPOINT_PRIMARY + (
+        f"?authuser={auth_user}" if auth_user and auth_user != "0" else ""
     )
 
-    base_headers: Dict[str, str] = {
+    # ntthanh2603 resumable upload against https://content-push.googleapis.com/upload
+    upload_headers: Dict[str, str] = {
+        "Accept": "*/*",
+        "Authorization": GEMINI_UPLOAD_AUTH,
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
         "Origin": "https://gemini.google.com",
         "Referer": "https://gemini.google.com/",
-        "X-Tenant-Id": "bard-storage",
         "Push-ID": push_id,
-        "Accept": "*/*",
-        "Sec-CH-UA": '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
-        "Sec-CH-UA-Mobile": "?0",
-        "Sec-CH-UA-Platform": '"Windows"',
-        "Sec-Fetch-Site": "same-site",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Dest": "empty",
+        "X-Goog-AuthUser": auth_user or "0",
+        "X-Goog-Upload-Command": "start",
+        "X-Goog-Upload-Header-Content-Length": size_str,
+        "X-Goog-Upload-Protocol": "resumable",
+        "X-Tenant-Id": "bard-storage",
     }
-    if pctx:
-        base_headers["X-Client-Pctx"] = pctx
 
-    # Try 2-step Resumable Upload first against push.clients6.google.com/upload/ (zexadev),
-    # then fallback to content-push.googleapis.com/upload (ntthanh2603).
-    for start_url, include_basic_auth in (
-        (clients6_start_url, False),
-        (UPLOAD_HOST_FALLBACK, True),
-    ):
-        start_headers: Dict[str, str] = {
-            **base_headers,
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "X-Goog-Upload-Command": "start",
-            "X-Goog-Upload-Protocol": "resumable",
-            "X-Goog-Upload-Header-Content-Length": size_str,
-        }
-        if include_basic_auth:
-            start_headers["Authorization"] = GEMINI_UPLOAD_AUTH
-            start_headers["Size"] = size_str
-
+    last_status = 0
+    for attempt in range(1, 4):
         try:
+            start_headers = {**upload_headers, "Size": size_str}
             start_status, start_resp_headers, _, _ = _https_request_sync(
                 start_url,
                 "POST",
                 jar,
                 headers=start_headers,
                 body=f"File name: {safe_name}".encode("utf-8"),
-                timeout=30,
+                timeout=20,
             )
+            last_status = start_status
             upload_url = next(
                 (
                     val.strip()
@@ -1586,16 +1632,17 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str, 
                 ),
                 None,
             )
-            if 200 <= start_status < 300 and upload_url:
-                final_headers: Dict[str, str] = {
-                    **base_headers,
-                    "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+            if (
+                200 <= start_status < 300
+                and upload_url
+                and _validate_upload_url(upload_url, UPLOAD_ENDPOINT_PRIMARY)
+            ):
+                final_headers = {
+                    **start_headers,
+                    "Content-Type": mime,
                     "X-Goog-Upload-Command": "upload, finalize",
                     "X-Goog-Upload-Offset": "0",
                 }
-                if include_basic_auth:
-                    final_headers["Authorization"] = GEMINI_UPLOAD_AUTH
-                    final_headers["Content-Type"] = mime
                 fin_status, _, fin_body, _ = _https_request_sync(
                     upload_url,
                     "POST",
@@ -1604,13 +1651,22 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str, 
                     body=raw_bytes,
                     timeout=45,
                 )
+                last_status = fin_status
                 ref = fin_body.strip()
+                # A real content-push ref starts with "/". A 200 error
+                # page is not a ref — returning it would make
+                # StreamGenerate hang on a file it can never resolve.
                 if 200 <= fin_status < 300 and ref.startswith("/"):
                     return ref, safe_name, mime
-        except Exception:
-            continue
 
-    # Final fallback: Authenticated multipart upload
+            if last_status not in (408, 425, 429, 500, 502, 503, 504):
+                break
+        except Exception:
+            pass
+        if attempt < 3:
+            time.sleep(0.4 * attempt)
+
+    # Fallback: Authenticated multipart upload to content-push.googleapis.com/upload
     boundary = f"----GeminiBoundary{uuid.uuid4().hex[:24]}"
     header_part = (
         f"--{boundary}\r\n"
@@ -1621,169 +1677,132 @@ def _upload_image_sync(ctx: Dict[str, Any], file_path: Path) -> Tuple[str, str, 
     body = header_part + raw_bytes + footer_part
 
     status_code, _, resp_body, _ = _https_request_sync(
-        UPLOAD_HOST_FALLBACK,
+        UPLOAD_ENDPOINT_PRIMARY,
         "POST",
         jar,
         headers={
-            **base_headers,
+            "Accept": "*/*",
             "Authorization": GEMINI_UPLOAD_AUTH,
+            "Origin": "https://gemini.google.com",
+            "Referer": "https://gemini.google.com/",
+            "Push-ID": push_id,
+            "X-Goog-AuthUser": auth_user or "0",
+            "X-Tenant-Id": "bard-storage",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
         },
         body=body,
         timeout=45,
     )
-    if status_code < 200 or status_code >= 300 or not resp_body.strip():
+    ref = resp_body.strip()
+    if status_code < 200 or status_code >= 300 or not ref.startswith("/"):
         raise GenerationServiceError(
-            f'Failed to upload image "{safe_name}" to Gemini ({status_code}).',
+            f'Failed to upload image "{safe_name}" to Gemini ({status_code or last_status}).',
             status_code=502,
             code="UPLOAD_FAILED",
         )
-    return resp_body.strip(), safe_name, mime
+    return ref, safe_name, mime
 
 
-def _inspect_stream_progress(raw_text: str) -> Tuple[bool, bool, bool]:
-    """
-    Inspect incremental StreamGenerate buffer (ntthanh2603 & zexadev stream reader).
-    Returns (saw_done_frame, saw_error_frame, has_candidate_answer).
-    Gemini Web keeps the HTTP connection open after sending the ["e", ...] end-of-response frame,
-    so stopping as soon as ["e", ...] arrives prevents hanging until the 90s socket timeout.
-    """
-    frames = _parse_streaming_frames(raw_text)
-    saw_done = False
-    saw_error = False
-    has_answer = False
+def _extract_bard_error(value: Any) -> Tuple[bool, List[int]]:
+    codes: List[int] = []
+    found = False
 
-    for part in frames:
-        if not isinstance(part, list) or not part:
+    def walk(node: Any) -> None:
+        nonlocal found
+        if isinstance(node, list):
+            for child in node:
+                walk(child)
+        elif isinstance(node, str):
+            if "BardErrorInfo" in node:
+                found = True
+        elif isinstance(node, int) and not isinstance(node, bool):
+            codes.append(node)
+
+    walk(value)
+    return found, codes
+
+
+def _is_canned_error_reply(text: str) -> bool:
+    trimmed = text.strip().lower()
+    if not trimmed:
+        return False
+    return any(r.strip().lower() == trimmed for r in DEFAULT_ERROR_REPLIES)
+
+
+def _extract_request_rejection(item: List[Any]) -> Optional[int]:
+    if len(item) < 6:
+        return None
+    if item[0] != "wrb.fr" or item[2] is not None:
+        return None
+    status_arr = item[5]
+    if not isinstance(status_arr, list) or not status_arr:
+        return None
+    code = status_arr[0]
+    if isinstance(code, int) and not isinstance(code, bool) and code > 0:
+        return code
+    if isinstance(code, float) and code > 0 and code.is_integer():
+        return int(code)
+    return None
+
+
+def _raise_for_rejection_code(code: int) -> None:
+    if code == 3:
+        raise GenerationServiceError(
+            "Gemini Web rejected the request (status 3, invalid argument); shorten the prompt or reduce image count/size.",
+            status_code=400,
+            code="REQUEST_REJECTED",
+        )
+    raise GenerationServiceError(
+        f"Gemini Web rejected the request (status {code}) without an answer.",
+        status_code=502,
+        code="RETRYABLE_REJECTED",
+    )
+
+
+def _inspect_frame_line(raw_line: bytes, signals: Dict[str, Any]) -> None:
+    line = raw_line.decode("utf-8", errors="replace").strip()
+    if line.startswith(")]}'"):
+        line = line[4:].strip()
+    if not line.startswith("["):
+        return
+    try:
+        root = json.loads(line)
+    except Exception:
+        return
+    if not isinstance(root, list):
+        return
+
+    for item in root:
+        if not isinstance(item, list) or not item:
             continue
-        if part[0] == "e":
-            saw_done = True
+        if item[0] == "e":
+            signals["finished"] = True
             continue
-
-        part5 = part[5] if len(part) > 5 else None
-        if (
-            isinstance(part5, list)
-            and len(part5) > 2
-            and isinstance(part5[2], list)
-            and part5[2]
-            and isinstance(part5[2][0], list)
-            and len(part5[2][0]) > 1
-            and isinstance(part5[2][0][1], list)
-            and part5[2][0][1]
-            and isinstance(part5[2][0][1][0], int)
-        ):
-            saw_error = True
+        found_bard, codes = _extract_bard_error(item)
+        if found_bard:
+            signals["bard_err"] = (
+                f"Google Gemini Web returned an error (BardErrorInfo code {codes})."
+                if codes
+                else "Google Gemini Web returned a BardErrorInfo block."
+            )
             continue
-
-        inner_str = part[2] if len(part) > 2 else None
-        if not isinstance(inner_str, str) or not inner_str:
+        rej_code = _extract_request_rejection(item)
+        if rej_code is not None:
+            signals["reject_code"] = rej_code
+            continue
+        if len(item) < 3 or not isinstance(item[2], str):
             continue
         try:
-            part_json = json.loads(inner_str)
+            payload = json.loads(item[2])
         except Exception:
             continue
-
-        if isinstance(part_json, dict):
-            field7 = part_json.get("7")
-            if isinstance(field7, list) and field7 and isinstance(field7[0], str) and field7[0].strip():
-                has_answer = True
-            continue
-
-        if not isinstance(part_json, list):
-            continue
-        candidates = part_json[4] if len(part_json) > 4 else None
-        if not isinstance(candidates, list) or not candidates:
-            continue
-        first_cand = candidates[0]
-        if not isinstance(first_cand, list):
-            continue
-        if (
-            len(first_cand) > 1
-            and isinstance(first_cand[1], list)
-            and first_cand[1]
-            and isinstance(first_cand[1][0], str)
-            and first_cand[1][0].strip()
-        ):
-            has_answer = True
-
-    return saw_done, saw_error, has_answer
-
-
-def _snapshot_text(raw_text: str) -> str:
-    """Latest answer text from a partial StreamGenerate buffer.
-
-    Same field logic as the final extraction in
-    _execute_single_turn_sync (dict "7" field, list candidates
-    [0][1][0], cleaned) but without error-code raising: error frames
-    are reported by the final extraction instead. Used only to
-    compute streaming deltas; the authoritative text still comes
-    from the final extraction.
-    """
-    text = ""
-    for part in _parse_streaming_frames(raw_text):
-        if not isinstance(part, list) or not part:
-            continue
-        inner_str = part[2] if len(part) > 2 else None
-        if not isinstance(inner_str, str) or not inner_str:
-            continue
-        try:
-            part_json = json.loads(inner_str)
-        except Exception:
-            continue
-        if isinstance(part_json, dict):
-            field7 = part_json.get("7")
-            if isinstance(field7, list) and field7 and isinstance(field7[0], str):
-                cleaned_7 = clean_response_text(field7[0])
-                if cleaned_7:
-                    text = cleaned_7
-            continue
-        if not isinstance(part_json, list):
-            continue
-        candidates = part_json[4] if len(part_json) > 4 else None
-        if not isinstance(candidates, list) or not candidates:
-            continue
-        first_cand = candidates[0]
-        if not isinstance(first_cand, list):
-            continue
-        cand_text = ""
-        if (
-            len(first_cand) > 1
-            and isinstance(first_cand[1], list)
-            and first_cand[1]
-            and isinstance(first_cand[1][0], str)
-        ):
-            cand_text = first_cand[1][0]
-        if (
-            re.match(r"^https?://googleusercontent\.com/card_content/\d+", cand_text)
-            and len(first_cand) > 22
-            and isinstance(first_cand[22], list)
-            and first_cand[22]
-            and isinstance(first_cand[22][0], str)
-        ):
-            cand_text = first_cand[22][0]
-        cleaned = clean_response_text(cand_text)
-        if cleaned:
-            text = cleaned
-    return text
-
-
-def _stream_delta(emitted: str, snapshot: str) -> Tuple[str, str, bool]:
-    """Diff a new snapshot against already-emitted text.
-
-    Returns (new_emitted, delta, reset). Normally the snapshot
-    extends what was emitted and the delta is the suffix. A stale
-    snapshot (a prefix of emitted) yields no delta. A snapshot that
-    does not extend emitted (the model restarted the answer) yields
-    the whole snapshot with reset=True: the client should replace
-    its text instead of appending.
-    """
-    if not snapshot or snapshot == emitted:
-        return emitted, "", False
-    if snapshot.startswith(emitted):
-        return snapshot, snapshot[len(emitted):], False
-    if emitted.startswith(snapshot):
-        return emitted, "", False
-    return snapshot, snapshot, True
+        if isinstance(payload, list):
+            if len(payload) > 4 and isinstance(payload[4], list) and payload[4]:
+                signals["saw_answer"] = True
+            if len(payload) > 2 and isinstance(payload[2], dict) and "7" in payload[2]:
+                signals["saw_answer"] = True
+        elif isinstance(payload, dict) and "7" in payload:
+            signals["saw_answer"] = True
 
 
 def _https_stream_generate_sync(
@@ -1791,13 +1810,12 @@ def _https_stream_generate_sync(
     jar: Dict[str, str],
     headers: Dict[str, str],
     body: str,
-    first_response_timeout: float = 45.0,
-    stream_idle_timeout: float = 10.0,
-    on_text: Optional[Callable[[str], None]] = None,
+    first_response_timeout: float = 20.0,
+    stream_idle_timeout: float = 15.0,
 ) -> Tuple[int, List[Tuple[str, str]], str]:
     """
-    Incremental StreamGenerate reader combining zexadev/gemini-web2api-go's idle watchdog
-    and ntthanh2603/gemini-web-to-api's immediate ["e", ...] completion frame detector.
+    ntthanh2603 incremental line-by-line StreamGenerate reader (O(N) scanFrames),
+    failing fast on BardErrorInfo or RequestRejectedError and stopping immediately on ["e", ...].
     """
     parsed = urllib.parse.urlsplit(url)
     scheme = parsed.scheme or "https"
@@ -1812,7 +1830,7 @@ def _https_stream_generate_sync(
         "User-Agent": USER_AGENT,
         "Accept": "*/*",
         "Accept-Language": "en-US,en;q=0.9",
-        "Connection": "keep-alive",
+        "Connection": "close",
         **headers,
     }
     cookie_str = format_cookie_header(jar)
@@ -1822,99 +1840,104 @@ def _https_stream_generate_sync(
 
     status_code = 0
     resp_headers: List[Tuple[str, str]] = []
-    chunks: List[bytes] = []
+    full_buf = bytearray()
+    scan_offset = 0
+    signals: Dict[str, Any] = {
+        "finished": False,
+        "saw_answer": False,
+        "bard_err": None,
+        "reject_code": None,
+    }
 
-    for attempt in (1, 2):
-        conn, was_pooled = _checkout_connection(scheme, host, port, int(first_response_timeout))
-        attempt_started = time.time()
+    conn = (
+        http.client.HTTPConnection(host, port, timeout=int(first_response_timeout))
+        if scheme == "http"
+        else http.client.HTTPSConnection(
+            host, port, timeout=int(first_response_timeout), context=_SSL_CTX
+        )
+    )
+    try:
         try:
             conn.request("POST", path, body=body_bytes, headers=req_headers)
             resp = conn.getresponse()
-            status_code = resp.status
-            resp_headers = resp.getheaders()
-            _merge_set_cookie_headers(jar, resp_headers)
+        except (TimeoutError, OSError) as req_exc:
+            raise GenerationServiceError(
+                "Timed out waiting for Gemini StreamGenerate response.",
+                status_code=504,
+                code="TIMEOUT",
+            ) from req_exc
 
-            if status_code != 200:
-                raw_err = resp.read()
-                _return_connection(scheme, host, port, conn, resp_headers)
-                return status_code, resp_headers, raw_err.decode("utf-8", errors="replace")
+        status_code = resp.status
+        resp_headers = resp.getheaders()
+        _merge_set_cookie_headers(jar, resp_headers)
 
-            chunks.clear()
-            has_answer = False
-            ended_cleanly_at_eof = False
+        if status_code != 200:
+            raw_err = resp.read()
+            return status_code, resp_headers, raw_err.decode("utf-8", errors="replace")
 
-            while True:
-                sock = getattr(conn, "sock", None)
-                wait_timeout = stream_idle_timeout if has_answer else first_response_timeout
-                if sock is not None:
-                    try:
-                        sock.settimeout(wait_timeout)
-                    except Exception:
-                        pass
-
+        while True:
+            sock = getattr(conn, "sock", None)
+            wait_timeout = stream_idle_timeout if signals["saw_answer"] else first_response_timeout
+            if sock is not None:
                 try:
-                    if hasattr(resp, "read1"):
-                        piece = resp.read1(16384)
-                    else:
-                        piece = resp.read(4096)
-                except (TimeoutError, OSError) as read_exc:
-                    if has_answer and chunks:
-                        # Gemini Web kept the stream idle after delivering the answer
-                        break
-                    raise GenerationServiceError(
-                        "Timed out waiting for Gemini StreamGenerate response.",
-                        status_code=504,
-                        code="TIMEOUT",
-                    ) from read_exc
-
-                if not piece:
-                    ended_cleanly_at_eof = True
-                    break
-
-                chunks.append(piece)
-                if b"\n" in piece or len(chunks) == 1:
-                    current_text = b"".join(chunks).decode("utf-8", errors="replace")
-                    saw_done, saw_error, answer_now = _inspect_stream_progress(current_text)
-                    if answer_now:
-                        has_answer = True
-                        if on_text is not None:
-                            try:
-                                on_text(_snapshot_text(current_text))
-                            except Exception:
-                                pass
-                    if saw_done or saw_error:
-                        break
-
-            if ended_cleanly_at_eof:
-                _return_connection(scheme, host, port, conn, resp_headers)
-            else:
-                try:
-                    conn.close()
+                    sock.settimeout(wait_timeout)
                 except Exception:
                     pass
-            break
-        except GenerationServiceError:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            raise
-        except Exception as exc:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            elapsed = time.time() - attempt_started
-            if (
-                was_pooled
-                and attempt == 1
-                and elapsed < 5.0
-                and not isinstance(exc, TimeoutError)
-            ):
-                continue
-            raise
 
-    return status_code, resp_headers, b"".join(chunks).decode("utf-8", errors="replace")
+            try:
+                if hasattr(resp, "read1"):
+                    piece = resp.read1(16384)
+                else:
+                    piece = resp.read(4096)
+            except (TimeoutError, OSError) as read_exc:
+                if signals["saw_answer"] and full_buf:
+                    break
+                raise GenerationServiceError(
+                    "Timed out waiting for Gemini StreamGenerate response.",
+                    status_code=504,
+                    code="TIMEOUT",
+                ) from read_exc
+
+            if not piece:
+                if scan_offset < len(full_buf):
+                    _inspect_frame_line(bytes(full_buf[scan_offset:]), signals)
+                    if signals["bard_err"]:
+                        raise GenerationServiceError(
+                            str(signals["bard_err"]),
+                            status_code=502,
+                            code="BARD_ERROR",
+                        )
+                    if signals["reject_code"] is not None:
+                        _raise_for_rejection_code(int(signals["reject_code"]))
+                break
+
+            full_buf.extend(piece)
+            while True:
+                nl = full_buf.find(b"\n", scan_offset)
+                if nl < 0:
+                    break
+                _inspect_frame_line(bytes(full_buf[scan_offset:nl]), signals)
+                scan_offset = nl + 1
+                if signals["bard_err"]:
+                    raise GenerationServiceError(
+                        str(signals["bard_err"]),
+                        status_code=502,
+                        code="BARD_ERROR",
+                    )
+                if signals["reject_code"] is not None:
+                    _raise_for_rejection_code(int(signals["reject_code"]))
+                if signals["finished"]:
+                    break
+
+            if signals["finished"]:
+                break
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    return status_code, resp_headers, full_buf.decode("utf-8", errors="replace")
 
 
 def _execute_single_turn_sync(
@@ -1923,8 +1946,10 @@ def _execute_single_turn_sync(
     requested_model: str,
     thinking_mode: Optional[Union[str, bool]] = None,
     extended_thinking: Optional[bool] = None,
+    temporary: Optional[bool] = None,
     force_fresh_session: bool = False,
-    on_text: Optional[Callable[[str], None]] = None,
+    uploaded_files_cache: Optional[List[Tuple[str, str, str]]] = None,
+    fast_mode: bool = False,
 ) -> Dict[str, Any]:
     active = get_active_cookies()
     if active is None:
@@ -1937,29 +1962,42 @@ def _execute_single_turn_sync(
     fp = _get_fingerprint(active)
     ctx, was_cached_session = _get_or_init_session_sync(active, force_refresh=force_fresh_session)
 
-    # Discover or reuse cached otAQ7b models
-    raw_models = _get_cached_or_discover_raw_models_sync(ctx, fp, fast_nonblocking=True)
+    # Discover or reuse cached otAQ7b models (cached for 15 min); skip blocking on fast paths
+    req_key = (requested_model or "").strip().lower()
+    use_nonblocking = bool(
+        fast_mode
+        or not req_key
+        or req_key in {"default", "auto", "gemini-auto", "gemini-3.5-flash-lite", "flash-lite", "lite"}
+    )
+    raw_models = _get_cached_or_discover_raw_models_sync(
+        ctx, fp, fast_nonblocking=use_nonblocking
+    )
 
-    selected, model_label, thinking_flag, resolved_mode = _select_target_model(
+    selected, model_label, thinking_flag, resolved_mode, think_wire = _select_target_model(
         raw_models, requested_model, thinking_mode, extended_thinking
     )
 
     req_file_data: Optional[List[Any]] = None
     if file_paths:
-        if len(file_paths) == 1:
-            uploaded = [_upload_image_sync(ctx, file_paths[0])]
+        if (
+            not force_fresh_session
+            and uploaded_files_cache is not None
+            and len(uploaded_files_cache) == len(file_paths)
+        ):
+            uploaded = list(uploaded_files_cache)
         else:
-            futures = [_BG_EXECUTOR.submit(_upload_image_sync, ctx, p) for p in file_paths]
-            uploaded = [f.result() for f in futures]
-        # Exact browser-captured file tuple shape from zexadev/gemini-web2api-go (gemini.go line 326):
-        # [[[ref, 1, None, mime], filename, None, None, None, None, None, None, [0]], ...]
-        req_file_data = [
-            [[ref, 1, None, mime], fname, None, None, None, None, None, None, [0]]
-            for ref, fname, mime in uploaded
-        ]
+            if len(file_paths) == 1:
+                uploaded = [_upload_image_sync(ctx, file_paths[0])]
+            else:
+                futures = [_BG_EXECUTOR.submit(_upload_image_sync, ctx, p) for p in file_paths]
+                uploaded = [f.result() for f in futures]
+            if uploaded_files_cache is not None:
+                uploaded_files_cache[:] = uploaded
+        # ntthanh2603 StreamGenerate file attachment shape: [[[file.ID], file.Name], ...]
+        req_file_data = [[[ref], fname] for ref, fname, _ in uploaded]
 
     cid: Optional[str] = None
-    is_temporary = _is_temporary_chat_enabled()
+    is_temporary = bool(temporary) if temporary is not None else _is_temporary_chat_enabled()
     try:
         reqid = int(ctx["req_id"])
         ctx["req_id"] = reqid + 100_000
@@ -1967,6 +2005,7 @@ def _execute_single_turn_sync(
         prefix = f"/u/{auth_user}" if auth_user else ""
 
         params: Dict[str, str] = {
+            "at": str(ctx["access_token"]),
             "hl": str(ctx.get("language") or DEFAULT_LANGUAGE),
             "_reqid": str(reqid),
             "rt": "c",
@@ -1984,18 +2023,15 @@ def _execute_single_turn_sync(
 
         uuid_upper = str(uuid.uuid4()).upper()
         model_num = int(selected["modelNumber"]) if selected else 1
-        think_wire = (
-            4
-            if (resolved_mode == "medium" and model_num == 8)
-            else (2 if thinking_flag else 1)
-        )
 
-        # zexadev/gemini-web2api-go (gemini.go line 582): 99-slot inner request array
-        inner_req_list: List[Any] = [None] * 99
-        inner_req_list[0] = [prompt, 0, None, req_file_data, None, None, 0]
+        # ntthanh2603 81-slot inner request array (inner[79]=modelNumber, inner[80]=thinkingLevel)
+        inner_req_list: List[Any] = [None] * 81
+        inner_req_list[0] = (
+            [prompt, 0, None, req_file_data, None, None, 0] if req_file_data else [prompt]
+        )
         inner_req_list[1] = [str(ctx.get("language") or DEFAULT_LANGUAGE)]
         inner_req_list[2] = DEFAULT_METADATA
-        inner_req_list[6] = [0]
+        inner_req_list[6] = [1]
         inner_req_list[7] = 1
         inner_req_list[10] = 1
         inner_req_list[11] = 0
@@ -2012,19 +2048,6 @@ def _execute_single_turn_sync(
         inner_req_list[68] = 1
         inner_req_list[79] = model_num
         inner_req_list[80] = think_wire
-        inner_req_list[91] = 0
-        inner_req_list[96] = 1 if think_wire != 1 else 0
-
-        # Mode 8 (4 Carbon / 4 Argon) anti-hang payload slots (zexadev gemini.go line 608)
-        if model_num == 8:
-            inner_req_list[6] = [1]
-            inner_req_list[30] = []
-            inner_req_list[49] = 40
-            inner_req_list[68] = 2
-            inner_req_list[83] = 1
-            inner_req_list[91] = 1
-            inner_req_list[96] = 1
-            inner_req_list[98] = 1
 
         model_headers = (
             _build_model_header(
@@ -2045,50 +2068,25 @@ def _execute_single_turn_sync(
             }
         )
 
-        referer_url = f"https://gemini.google.com{prefix}/app"
         req_headers: Dict[str, str] = {
-            "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+            "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
             "Origin": "https://gemini.google.com",
-            "Referer": referer_url,
+            "Referer": "https://gemini.google.com/",
             "X-Same-Domain": "1",
-            "X-Goog-AuthUser": auth_user if auth_user else "0",
             "x-goog-ext-525005358-jspb": f'["{uuid_upper}",1]',
-            "Sec-CH-UA": '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
-            "Sec-CH-UA-Mobile": "?0",
-            "Sec-CH-UA-Platform": '"Windows"',
-            "Sec-Fetch-Site": "same-origin",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Dest": "empty",
             **model_headers,
         }
-        sapisid_auth = _make_sapisid_hash(ctx["cookies"])
-        if sapisid_auth:
-            req_headers["Authorization"] = sapisid_auth
 
-        try:
-            status_code, _, gen_body = _https_stream_generate_sync(
-                gen_url,
-                ctx["cookies"],
-                headers=req_headers,
-                body=form_body,
-                first_response_timeout=15.0,
-                stream_idle_timeout=5.0,
-                on_text=on_text,
-            )
-        except GenerationServiceError as stream_exc:
-            # zexadev CHANGELOG v4.29: Free Google accounts silently hang on paid-only Mode 3 / Mode 8.
-            # Automatically fall back to Gemini 4 Hydrogen (Mode 1) on first-frame timeout.
-            if stream_exc.code == "TIMEOUT" and model_num in (3, 8):
-                return _execute_single_turn_sync(
-                    prompt,
-                    file_paths,
-                    "gemini-4-hydrogen",
-                    thinking_mode,
-                    extended_thinking,
-                    force_fresh_session=force_fresh_session,
-                    on_text=on_text,
-                )
-            raise
+        first_timeout = _get_first_response_timeout_s(thinking_flag)
+        stream_idle_timeout = _get_stream_idle_timeout_s()
+        status_code, _, gen_body = _https_stream_generate_sync(
+            gen_url,
+            ctx["cookies"],
+            headers=req_headers,
+            body=form_body,
+            first_response_timeout=first_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+        )
 
         if status_code in (401, 403) and was_cached_session and not force_fresh_session:
             _invalidate_session_cache(fp)
@@ -2098,8 +2096,10 @@ def _execute_single_turn_sync(
                 requested_model,
                 thinking_mode,
                 extended_thinking,
+                temporary=temporary,
                 force_fresh_session=True,
-                on_text=on_text,
+                uploaded_files_cache=uploaded_files_cache,
+                fast_mode=fast_mode,
             )
 
         if status_code == 429:
@@ -2117,11 +2117,28 @@ def _execute_single_turn_sync(
 
         frames = _parse_streaming_frames(gen_body)
         final_text = ""
-        final_thoughts = ""
+        reasoning_labels: List[str] = []
 
         for part in frames:
             if not isinstance(part, list):
                 continue
+
+            found_bard, bard_codes = _extract_bard_error(part)
+            if found_bard:
+                attach_note = (
+                    f" The request included {len(file_paths)} uploaded image(s); an unsupported or corrupted image can also trigger this."
+                    if file_paths
+                    else ""
+                )
+                raise GenerationServiceError(
+                    f"Google Gemini Web returned an error (BardErrorInfo code {bard_codes}).{attach_note}",
+                    status_code=502,
+                    code="BARD_ERROR",
+                )
+
+            rej_code = _extract_request_rejection(part)
+            if rej_code is not None:
+                _raise_for_rejection_code(rej_code)
 
             part5 = part[5] if len(part) > 5 else None
             err_code = None
@@ -2177,7 +2194,6 @@ def _execute_single_turn_sync(
             except Exception:
                 continue
 
-            # Support numbered-field streaming updates (payload[2]["7"][0]) from gemini_stream.go
             if isinstance(part_json, dict):
                 field7 = part_json.get("7")
                 if isinstance(field7, list) and field7 and isinstance(field7[0], str):
@@ -2188,6 +2204,24 @@ def _execute_single_turn_sync(
 
             if not isinstance(part_json, list):
                 continue
+
+            # ntthanh2603 thinking status label: payload[2]["7"][5][0]
+            if len(part_json) > 2 and isinstance(part_json[2], dict):
+                f7 = part_json[2].get("7")
+                if isinstance(f7, list) and f7:
+                    if isinstance(f7[0], str) and f7[0]:
+                        cleaned_f7 = clean_response_text(f7[0])
+                        if cleaned_f7:
+                            final_text = cleaned_f7
+                    elif (
+                        len(f7) > 5
+                        and isinstance(f7[5], list)
+                        and f7[5]
+                        and isinstance(f7[5][0], str)
+                    ):
+                        lbl = f7[5][0].strip()
+                        if lbl and (not reasoning_labels or reasoning_labels[-1] != lbl):
+                            reasoning_labels.append(lbl)
 
             m_data = part_json[1] if len(part_json) > 1 else None
             if isinstance(m_data, list) and m_data and isinstance(m_data[0], str) and m_data[0]:
@@ -2232,8 +2266,19 @@ def _execute_single_turn_sync(
                 and isinstance(first_cand[37][0][0], str)
             ):
                 cleaned_thoughts = clean_response_text(first_cand[37][0][0])
-                if cleaned_thoughts:
-                    final_thoughts = cleaned_thoughts
+                if cleaned_thoughts and (
+                    not reasoning_labels or reasoning_labels[-1] != cleaned_thoughts
+                ):
+                    reasoning_labels.append(cleaned_thoughts)
+
+        final_thoughts = "\n".join(reasoning_labels)
+
+        if _is_canned_error_reply(final_text):
+            raise GenerationServiceError(
+                f'Gemini returned a canned error reply: "{final_text}"',
+                status_code=502,
+                code="RETRYABLE_ERROR_REPLY",
+            )
 
         if not final_text:
             if was_cached_session and not force_fresh_session:
@@ -2244,8 +2289,9 @@ def _execute_single_turn_sync(
                     requested_model,
                     thinking_mode,
                     extended_thinking,
+                    temporary=temporary,
                     force_fresh_session=True,
-                    on_text=on_text,
+                    uploaded_files_cache=uploaded_files_cache,
                 )
             raise GenerationServiceError(
                 "Gemini returned an empty response. Your cookies may need refreshing in Cookie Admin.",
@@ -2259,9 +2305,10 @@ def _execute_single_turn_sync(
             "model": model_label,
             "thinking_mode": resolved_mode,
             "thinking_enabled": thinking_flag,
+            "temporary": is_temporary,
         }
     finally:
-        # Persist any rotated cookies in background; GzXR5e is skipped when Temporary Chat (inner[45]=1) is active
+        # Persist any rotated cookies in background; GzXR5e is skipped when temporary=True
         if os.getenv("VERCEL"):
             _delete_chat_and_persist_bg(active, ctx, cid, fp, is_temporary=is_temporary)
         else:
@@ -2288,8 +2335,10 @@ async def run_stateless_generate(
     requested_model: str = "gemini-2.5-flash",
     thinking_mode: Optional[Union[str, bool]] = None,
     extended_thinking: Optional[bool] = None,
+    temporary: Optional[bool] = None,
     json_mode: bool = False,
     json_schema: Any = None,
+    fast_mode: bool = False,
 ) -> Dict[str, Any]:
     effective_prompt = prompt
     if json_mode:
@@ -2306,6 +2355,10 @@ async def run_stateless_generate(
     retries = _max_retries()
     last_exc: Optional[GenerationServiceError] = None
     result: Optional[Dict[str, Any]] = None
+    uploaded_files_cache: List[Tuple[str, str, str]] = []
+    current_temporary = (
+        bool(temporary) if temporary is not None else _is_temporary_chat_enabled()
+    )
 
     for attempt in range(1, retries + 1):
         try:
@@ -2316,14 +2369,26 @@ async def run_stateless_generate(
                 requested_model,
                 thinking_mode,
                 extended_thinking,
+                current_temporary,
+                False,
+                uploaded_files_cache,
+                fast_mode,
             )
             break
         except GenerationServiceError as exc:
             last_exc = exc
-            retryable = exc.code in {"RETRYABLE_1013", "EMPTY_RESPONSE"} or exc.status_code >= 500
+            retryable = exc.code in {
+                "TIMEOUT",
+                "RETRYABLE_1013",
+                "RETRYABLE_REJECTED",
+                "RETRYABLE_ERROR_REPLY",
+                "EMPTY_RESPONSE",
+            } or exc.status_code >= 500
             if not retryable or attempt >= retries:
                 raise
-            await asyncio.sleep(0.4 * attempt)
+            if file_paths and current_temporary:
+                current_temporary = False
+            await asyncio.sleep(0.35 * attempt)
 
     if result is None:
         if last_exc is not None:
@@ -2348,6 +2413,10 @@ async def run_stateless_generate(
                 requested_model,
                 thinking_mode,
                 extended_thinking,
+                bool(result.get("temporary", current_temporary)),
+                False,
+                uploaded_files_cache,
+                fast_mode,
             )
             valid_repaired = extract_valid_json(str(repaired.get("text") or ""))
             if valid_repaired:
@@ -2359,132 +2428,3 @@ async def run_stateless_generate(
             pass
 
     return result
-
-
-async def run_stateless_generate_stream(
-    prompt: str,
-    file_paths: List[Path],
-    requested_model: str = "gemini-2.5-flash",
-    thinking_mode: Optional[Union[str, bool]] = None,
-    extended_thinking: Optional[bool] = None,
-    json_mode: bool = False,
-    json_schema: Any = None,
-):
-    """Stream a single-turn generation as it arrives from Gemini Web.
-
-    Yields {"type": "delta", "text": ...} (with optional "reset": True
-    when the model restarted the answer — the client should replace
-    its text instead of appending) and finally
-    {"type": "done", "result": {...}} with the same result shape as
-    run_stateless_generate. Raises GenerationServiceError on failure;
-    a failure after deltas were emitted is reported by the caller as
-    an SSE error event.
-
-    Single attempt, no retry loop: a retry would re-emit the answer
-    from the start, so a failed stream ends instead of restarting
-    (the client can retry with the buffered endpoint). The
-    pre-first-chunk fallbacks inside _execute_single_turn_sync
-    (fresh session on 401/403, hydrogen on first-frame timeout)
-    still apply, since no text has been emitted yet. With json_mode
-    the streamed deltas are raw text; the done event carries the
-    validated (repaired if needed) JSON, exactly like the buffered
-    path — the done event is authoritative.
-    """
-    effective_prompt = prompt
-    if json_mode:
-        schema_note = (
-            f"Match this JSON Schema strictly:\n{json.dumps(json_schema)}"
-            if json_schema
-            else "Return a single valid JSON object or array."
-        )
-        effective_prompt = (
-            "Respond with valid JSON ONLY. Do not use markdown code fences and do not include any text outside the JSON.\n"
-            f"{schema_note}\n\n{prompt}"
-        )
-
-    q: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
-
-    def _on_text(snapshot: str) -> None:
-        q.put(("text", snapshot))
-
-    async def _run_worker() -> None:
-        try:
-            res = await asyncio.to_thread(
-                _execute_single_turn_sync,
-                effective_prompt,
-                file_paths,
-                requested_model,
-                thinking_mode=thinking_mode,
-                extended_thinking=extended_thinking,
-                on_text=_on_text,
-            )
-            q.put(("done", res))
-        except BaseException as exc:  # noqa: BLE001 — forwarded to the consumer
-            q.put(("error", exc))
-
-    worker_task = asyncio.create_task(_run_worker())
-
-    emitted = ""
-    result: Optional[Dict[str, Any]] = None
-    try:
-        while True:
-            try:
-                kind, payload = await asyncio.wait_for(
-                    asyncio.to_thread(q.get), timeout=180
-                )
-            except TimeoutError:
-                worker_task.cancel()
-                raise GenerationServiceError(
-                    "Timed out waiting for Gemini stream.",
-                    status_code=504,
-                    code="TIMEOUT",
-                )
-            if kind == "text":
-                emitted, delta, reset = _stream_delta(emitted, payload)
-                if delta:
-                    event: Dict[str, Any] = {"type": "delta", "text": delta}
-                    if reset:
-                        event["reset"] = True
-                    yield event
-            elif kind == "done":
-                result = payload
-                break
-            elif kind == "error":
-                raise payload
-    finally:
-        if not worker_task.done():
-            worker_task.cancel()
-
-    if result is None:
-        raise GenerationServiceError(
-            "Generation failed.", status_code=500
-        )
-
-    if json_mode:
-        valid = extract_valid_json(str(result.get("text") or ""))
-        if valid:
-            result["text"] = valid
-        else:
-            repair_prompt = (
-                f"{effective_prompt}\n\n"
-                "Your previous reply was not valid JSON. Reply again with strict JSON ONLY (no markdown fences, no commentary)."
-            )
-            try:
-                repaired = await asyncio.to_thread(
-                    _execute_single_turn_sync,
-                    repair_prompt,
-                    file_paths,
-                    requested_model,
-                    thinking_mode,
-                    extended_thinking,
-                )
-                valid_repaired = extract_valid_json(str(repaired.get("text") or ""))
-                if valid_repaired:
-                    repaired["text"] = valid_repaired
-                    if not repaired.get("thoughts") and result.get("thoughts"):
-                        repaired["thoughts"] = result["thoughts"]
-                    result = repaired
-            except Exception:
-                pass
-
-    yield {"type": "done", "result": result}

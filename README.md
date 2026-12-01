@@ -56,31 +56,6 @@ resp.raise_for_status()
 print(resp.json()["text"])
 ```
 
-#### Streaming (opt-in) — `POST /api/generate` with `"stream": true`
-
-By default `/api/generate` (and `/api/generate/fast`) wait for the full answer and return one JSON object — every existing client keeps working exactly as before. Send `"stream": true` in the JSON body (or a `stream=true` form field, or `?stream=true` / `X-Stream: true` for raw-binary requests) and the same generation comes back as Server-Sent Events, text arriving as the model writes it — first words in about a second, like the Gemini website:
-
-```bash
-curl -N -X POST "http://localhost:3000/api/generate" \
-  -H "Authorization: Bearer YOUR_APP_PASSWORD" \
-  -H "Content-Type: application/json" \
-  -d '{"prompt": "Write a haiku about rain", "model": "gemini-3.6-flash", "stream": true}'
-```
-
-Events:
-
-```text
-data: {"delta": "Soft rain", "done": false}
-data: {"delta": " on the roof...", "done": false}
-data: {"success": true, "mode": "standard", "model": "gemini-3.6-flash", "thinking_mode": "off", "thinking_enabled": false, "thoughts": "", "images_processed": 0, "payload_bytes": 0, "duration_ms": 2140, "text": "Soft rain on the roof...", "done": true, "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20}}
-data: [DONE]
-```
-
-- Each `delta` is the new text since the previous event (append it). A rare `{"delta": "...", "reset": true}` means the model restarted the answer — replace your text instead of appending.
-- The final event carries the same fields as the normal JSON response, plus `"done": true` and `"usage"` (usage headers are not sent on streamed responses).
-- A failure mid-stream is `data: {"error": "...", "code": "...", "done": true}` followed by `[DONE]`, not a 500.
-- Streaming is a single attempt with no retry loop (a retry would re-emit the answer from the start) — on error, retry with the normal non-streaming request. With `json_mode` the deltas are raw text; the final event carries the validated JSON, exactly like the buffered path.
-
 #### Fast Binary Extraction (`POST /api/generate/fast` — Fastest & Lowest Overhead)
 
 For the fastest response time and ~35–50% smaller wire payload than Base64 JSON, send binary images directly (`WebP` or `JPEG`) to `POST /api/generate/fast`. It defaults to `gemini-flash` with `thinking=false` and `json_mode=true`, and accepts either `multipart/form-data` or a raw `Content-Type: image/webp` binary stream:

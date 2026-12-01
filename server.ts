@@ -16,6 +16,7 @@ import {
   generateWithGeminiCookies,
   normalizeThinkingMode,
   parseCookieHeaderString,
+  prewarmGeminiSession,
   rotateGoogleSessionCookies,
   sanitizeAuthUser,
   THINKING_MODES_CATALOG,
@@ -30,11 +31,18 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const SESSION_COOKIE_NAME = 'gateway_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 12;
-const MAX_TOTAL_BYTES = 4_500_000;
-const MAX_SINGLE_FILE_BYTES = 4_000_000;
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const MAX_TOTAL_BYTES = IS_VERCEL ? 4_500_000 : 20_000_000;
+const MAX_SINGLE_FILE_BYTES = IS_VERCEL ? 4_000_000 : 20_000_000;
+const formatMbLimit = (bytes: number): string => {
+  const mb = bytes / 1_000_000;
+  return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+};
+const MAX_TOTAL_LIMIT_LABEL = formatMbLimit(MAX_TOTAL_BYTES);
+const MAX_SINGLE_FILE_LIMIT_LABEL = formatMbLimit(MAX_SINGLE_FILE_BYTES);
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MIME_TO_EXT: Record<string, string> = {
@@ -121,6 +129,11 @@ interface MongoUsageDocument {
 }
 
 const DEFAULT_MODEL_LIMITS: Record<string, ModelLimitRule> = {
+  'gemini-3.6-flash': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-3.5-flash-lite': { rpmLimit: 60, rpdLimit: 1000 },
+  'gemini-4-hydrogen': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-4-neon': { rpmLimit: 15, rpdLimit: 150 },
+  'gemini-4-carbon': { rpmLimit: 10, rpdLimit: 100 },
   'gemini-2.5-flash': { rpmLimit: 30, rpdLimit: 500 },
   'gemini-2.5-pro': { rpmLimit: 15, rpdLimit: 150 },
   'gemini-2.5-flash-thinking': { rpmLimit: 15, rpdLimit: 200 },
@@ -196,16 +209,32 @@ function getSigningKey(): string {
 
 function getCookieStorePath(): string {
   const configured = cleanEnvValue(process.env.COOKIE_STORE_PATH);
-  return configured || path.join(os.tmpdir(), 'gemini_cookie_store.enc');
+  if (configured) return configured;
+  const railwayVol = cleanEnvValue(process.env.RAILWAY_VOLUME_MOUNT_PATH);
+  if (railwayVol) return path.join(railwayVol, 'gemini_cookie_store.enc');
+  return path.join(os.tmpdir(), 'gemini_cookie_store.enc');
 }
 
 function getUsageStorePath(): string {
   const configured = cleanEnvValue(process.env.USAGE_STORE_PATH);
-  return configured || path.join(os.tmpdir(), 'gemini_usage_store.json');
+  if (configured) return configured;
+  const railwayVol = cleanEnvValue(process.env.RAILWAY_VOLUME_MOUNT_PATH);
+  if (railwayVol) return path.join(railwayVol, 'gemini_usage_store.json');
+  return path.join(os.tmpdir(), 'gemini_usage_store.json');
 }
 
+let cachedDerivedKeyMaterial = '';
+let cachedDerivedKeyBuf: Buffer | null = null;
+
 function deriveEncryptionKey(): Buffer {
-  return crypto.pbkdf2Sync(getSecretMaterial(), COOKIE_SALT, 200_000, 32, 'sha256');
+  const material = getSecretMaterial();
+  if (cachedDerivedKeyBuf && cachedDerivedKeyMaterial === material) {
+    return cachedDerivedKeyBuf;
+  }
+  const derived = crypto.pbkdf2Sync(material, COOKIE_SALT, 200_000, 32, 'sha256');
+  cachedDerivedKeyMaterial = material;
+  cachedDerivedKeyBuf = derived;
+  return derived;
 }
 
 function encryptStd1Token(plaintext: Buffer): string {
@@ -804,7 +833,7 @@ async function recordCompletedUsage(
   entry.totalRequestsAllTime = Number(entry.totalRequestsAllTime || 0) + 1;
   entry.lastUsedAt = nowIso;
 
-  await persistUsageState(state);
+  void persistUsageState(state).catch(() => {});
   return buildRateLimitHeaders(modelId);
 }
 
@@ -1199,7 +1228,7 @@ async function persistRotatedIfNeeded(
   forceTimestampUpdate = false,
 ): Promise<void> {
   if ((!rotated && !forceTimestampUpdate) || active.source !== 'admin_store') return;
-  await saveEncryptedCookies({
+  const persistPromise = saveEncryptedCookies({
     mode: active.mode,
     cookie_header:
       active.mode === 'header' ? rotated?.cookieHeader || active.cookieHeader : undefined,
@@ -1209,6 +1238,11 @@ async function persistRotatedIfNeeded(
     updated_at: active.updatedAt || undefined,
     last_refreshed_at: new Date().toISOString(),
   }).catch(() => {});
+  if (forceTimestampUpdate) {
+    await persistPromise;
+  } else {
+    void persistPromise;
+  }
 }
 
 async function getAvailableModelsCached() {
@@ -1418,7 +1452,11 @@ function decodeBase64ToBuffer(rawB64: string, index: number): Buffer {
     throw new GeminiWebError(`Invalid base64 image payload at index ${index}.`, 400, 'INVALID_IMAGE');
   }
   if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
-    throw new GeminiWebError(`Image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+    throw new GeminiWebError(
+      `Image #${index} exceeds ${MAX_SINGLE_FILE_LIMIT_LABEL} limit.`,
+      413,
+      'PAYLOAD_TOO_LARGE',
+    );
   }
   return buffer;
 }
@@ -1464,7 +1502,11 @@ async function resolveImageUrlToInput(
     }
     const buffer = Buffer.from(await resp.arrayBuffer());
     if (buffer.byteLength > MAX_SINGLE_FILE_BYTES) {
-      throw new GeminiWebError(`Remote image #${index} exceeds 4 MB limit.`, 413, 'PAYLOAD_TOO_LARGE');
+      throw new GeminiWebError(
+        `Remote image #${index} exceeds ${MAX_SINGLE_FILE_LIMIT_LABEL} limit.`,
+        413,
+        'PAYLOAD_TOO_LARGE',
+      );
     }
     const filename = `openai_img_${index}${MIME_TO_EXT[mime]}`;
     await fs.writeFile(path.join(tempDir, filename), buffer);
@@ -1544,11 +1586,14 @@ const PYTHON_EXPORT_FILES = [
   'api/cookie_store.py',
   'api/gemini_service.py',
   'api/auth.py',
+  'api/identity_check.py',
+  'api/identity_routes.py',
   'frontend/index.html',
   'frontend/style.css',
   'frontend/app.js',
   'requirements.txt',
   'vercel.json',
+  'railway.json',
   'Dockerfile',
   'README.md',
 ];
@@ -1587,10 +1632,14 @@ async function createServer() {
   app.use('/v1beta', corsMiddleware);
   app.use('/claude', corsMiddleware);
   app.use('/gemini', corsMiddleware);
-  app.use(express.json({ limit: '15mb' }));
+  app.use(express.json({ limit: IS_VERCEL ? '10mb' : '30mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok' });
+    res.json({
+      status: 'ok',
+      maxUploadBytes: MAX_TOTAL_BYTES,
+      maxSingleFileBytes: MAX_SINGLE_FILE_BYTES,
+    });
   });
 
   app.get('/api/auth/status', (req, res) => {
@@ -1611,24 +1660,28 @@ async function createServer() {
     }
     const token = createSessionToken();
     const isHttps = isHttpsRequest(req);
-    res.cookie(SESSION_COOKIE_NAME, token, {
+    const cookieOpts = {
       httpOnly: true,
-      sameSite: isHttps ? 'none' : 'lax',
+      sameSite: isHttps ? ('none' as const) : ('lax' as const),
       secure: isHttps,
+      ...(isHttps ? { partitioned: true } : {}),
       maxAge: SESSION_TTL_SECONDS * 1000,
       path: '/',
-    });
+    } as express.CookieOptions;
+    res.cookie(SESSION_COOKIE_NAME, token, cookieOpts);
     res.json({ ok: true, adminToken: token });
   });
 
   app.post('/api/logout', (req, res) => {
     const isHttps = isHttpsRequest(req);
-    res.clearCookie(SESSION_COOKIE_NAME, {
+    const clearOpts = {
       httpOnly: true,
-      sameSite: isHttps ? 'none' : 'lax',
+      sameSite: isHttps ? ('none' as const) : ('lax' as const),
       secure: isHttps,
+      ...(isHttps ? { partitioned: true } : {}),
       path: '/',
-    });
+    } as express.CookieOptions;
+    res.clearCookie(SESSION_COOKIE_NAME, clearOpts);
     res.json({ ok: true });
   });
 
@@ -1752,6 +1805,12 @@ async function createServer() {
         fetchedAt: Date.now(),
         models: validation.models,
       };
+      void prewarmGeminiSession({
+        cookieHeader: finalHeader,
+        psid: finalPsid,
+        psidts: finalPsidts,
+        authUser: finalAuthUser,
+      }).catch(() => {});
 
       const statusPayload = await getCookieStatus();
       res.json({
@@ -1829,7 +1888,7 @@ async function createServer() {
 
   const rawBinaryMiddleware = express.raw({
     type: ['image/*', 'application/octet-stream'],
-    limit: '5mb',
+    limit: IS_VERCEL ? '5mb' : '21mb',
   });
 
   const multipartGenerateMiddleware = (req: Request, res: Response, next: NextFunction) => {
@@ -1877,7 +1936,7 @@ async function createServer() {
       const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
       const uploadedFiles = [...(filesMap.files || []), ...(filesMap.images || [])];
 
-      const defaultModel = 'gemini-2.5-flash';
+      const defaultModel = fastMode ? 'gemini-auto' : 'gemini-3.6-flash';
       const requestedModel = (
         typeof req.body?.model === 'string' && req.body.model.trim()
           ? req.body.model
@@ -1919,7 +1978,17 @@ async function createServer() {
           ? rawJsonMode === true ||
             String(rawJsonMode).toLowerCase() === 'true' ||
             String(rawJsonMode) === '1'
-          : fastMode;
+          : false;
+
+      const rawTemporary = !isRawBinary
+        ? req.body?.temporary ?? req.query.temporary ?? req.headers['x-temporary']
+        : req.query.temporary ?? req.headers['x-temporary'];
+      const temporary =
+        rawTemporary !== undefined && rawTemporary !== ''
+          ? rawTemporary === true ||
+            String(rawTemporary).toLowerCase() === 'true' ||
+            String(rawTemporary) === '1'
+          : undefined;
 
       const jsonSchema = !isRawBinary ? req.body?.json_schema : undefined;
 
@@ -1946,7 +2015,9 @@ async function createServer() {
             return;
           }
           if (rawBuf.byteLength > MAX_SINGLE_FILE_BYTES) {
-            res.status(413).json({ detail: 'Image payload exceeds 4 MB limit.' });
+            res.status(413).json({
+              detail: `Image payload exceeds ${MAX_SINGLE_FILE_LIMIT_LABEL} limit.`,
+            });
             return;
           }
           const mime = detectMimeFromBuffer(rawBuf, ctype);
@@ -1975,7 +2046,9 @@ async function createServer() {
           }
           totalBytes += file.size;
           if (totalBytes > MAX_TOTAL_BYTES) {
-            res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
+            res.status(413).json({
+              detail: `Total upload payload exceeds ${MAX_TOTAL_LIMIT_LABEL} limit.`,
+            });
             return;
           }
           const ext = MIME_TO_EXT[mime];
@@ -2012,7 +2085,9 @@ async function createServer() {
             const staged = await stageFlexibleImageItem(item, stagedImages.length + 1, tempDir);
             totalBytes += staged.buffer.byteLength;
             if (totalBytes > MAX_TOTAL_BYTES) {
-              res.status(413).json({ detail: 'Total upload payload exceeds 4.5 MB limit.' });
+              res.status(413).json({
+                detail: `Total upload payload exceeds ${MAX_TOTAL_LIMIT_LABEL} limit.`,
+              });
               return;
             }
             stagedImages.push(staged);
@@ -2041,6 +2116,8 @@ async function createServer() {
           thinkingMode: resolvedThinkingMode,
           jsonMode,
           jsonSchema,
+          temporary,
+          fastMode,
           maxRetries: 3,
         });
         await persistRotatedIfNeeded(activeCookies, webResult.rotatedCookies);
@@ -2059,6 +2136,7 @@ async function createServer() {
           model: webResult.model,
           thinking_mode: webResult.thinkingMode,
           thinking_enabled: webResult.thinkingEnabled,
+          temporary: webResult.temporary,
           thoughts: webResult.thoughts,
           images_processed: stagedImages.length,
           payload_bytes: totalBytes,
@@ -2195,7 +2273,10 @@ async function createServer() {
       const totalBytes = stagedImages.reduce((s, img) => s + img.buffer.byteLength, 0);
       if (totalBytes > MAX_TOTAL_BYTES) {
         res.status(413).json({
-          error: { message: 'Total image payload exceeds 4.5 MB limit.', type: 'invalid_request_error' },
+          error: {
+            message: `Total image payload exceeds ${MAX_TOTAL_LIMIT_LABEL} limit.`,
+            type: 'invalid_request_error',
+          },
         });
         return;
       }
@@ -2520,7 +2601,10 @@ async function createServer() {
       if (totalBytes > MAX_TOTAL_BYTES) {
         res.status(413).json({
           type: 'error',
-          error: { type: 'invalid_request_error', message: 'Total image payload exceeds 4.5 MB limit.' },
+          error: {
+            type: 'invalid_request_error',
+            message: `Total image payload exceeds ${MAX_TOTAL_LIMIT_LABEL} limit.`,
+          },
         });
         return;
       }
@@ -2892,7 +2976,7 @@ async function createServer() {
         res.status(413).json({
           error: {
             code: 413,
-            message: 'Total image payload exceeds 4.5 MB limit.',
+            message: `Total image payload exceeds ${MAX_TOTAL_LIMIT_LABEL} limit.`,
             status: 'INVALID_ARGUMENT',
           },
         });
@@ -3011,7 +3095,9 @@ async function createServer() {
 
   app.use((err: Error & { code?: string }, _req: Request, res: Response, next: NextFunction) => {
     if (err?.code === 'LIMIT_FILE_SIZE') {
-      res.status(413).json({ detail: 'An uploaded image exceeds the 4 MB single-file limit.' });
+      res.status(413).json({
+        detail: `An uploaded image exceeds the ${MAX_SINGLE_FILE_LIMIT_LABEL} single-file limit.`,
+      });
       return;
     }
     if (err) {
@@ -3036,25 +3122,33 @@ async function createServer() {
     });
   }
 
-  let keepAliveInFlight = false;
-  const keepAliveInterval = setInterval(async () => {
-    if (keepAliveInFlight) return;
-    keepAliveInFlight = true;
-    try {
-      const active = await getActiveCookies();
-      if (!active || active.source !== 'admin_store') return;
-      const rotation = await rotateGoogleSessionCookies(toCookieInput(active));
-      await persistRotatedIfNeeded(active, rotation.rotatedCookies, true);
-    } catch {
-      // Background refresh failure is non-fatal
-    } finally {
-      keepAliveInFlight = false;
-    }
-  }, 8 * 60 * 1000);
-  keepAliveInterval.unref();
+  // Passive session health check only on a 24h interval when explicitly enabled (ntthanh2603 pattern),
+  // never hammering accounts.google.com/RotateCookies every 8 minutes (which triggers Google session revocations).
+  if (cleanEnvValue(process.env.GEMINI_AUTO_REFRESH).toLowerCase() === 'true') {
+    let keepAliveInFlight = false;
+    const refreshHours = Math.max(1, Number(process.env.GEMINI_REFRESH_INTERVAL_HOURS) || 24);
+    const keepAliveInterval = setInterval(async () => {
+      if (keepAliveInFlight) return;
+      keepAliveInFlight = true;
+      try {
+        const active = await getActiveCookies();
+        if (!active || active.source !== 'admin_store') return;
+        const rotation = await rotateGoogleSessionCookies(toCookieInput(active));
+        await persistRotatedIfNeeded(active, rotation.rotatedCookies, true);
+      } catch {
+        // Background check failure is non-fatal
+      } finally {
+        keepAliveInFlight = false;
+      }
+    }, refreshHours * 60 * 60 * 1000);
+    keepAliveInterval.unref();
+  }
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Gemini Gateway server running on http://0.0.0.0:${PORT}`);
+    void getActiveCookies()
+      .then((active) => (active ? prewarmGeminiSession(toCookieInput(active)) : undefined))
+      .catch(() => {});
   });
 }
 

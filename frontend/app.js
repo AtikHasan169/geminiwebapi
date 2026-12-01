@@ -7,10 +7,15 @@ Rules:
 - Format all dates as DD-MM-YYYY.
 - Return ONLY valid JSON with no markdown explanation.`;
 
-  const MAX_DIMENSION = 1600;
-  const JPEG_QUALITY = 0.8;
-  const MAX_TOTAL_BYTES = 4_500_000;
   const ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+  function formatByteCount(bytes) {
+    if (bytes >= 1_000_000) {
+      const mb = bytes / 1_000_000;
+      return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+    }
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
 
   const state = {
     view: "test",
@@ -19,6 +24,8 @@ Rules:
     adminToken: null,
     activeTab: "python",
     cookieMode: "header",
+    maxUploadBytes: 20_000_000,
+    maxSingleFileBytes: 20_000_000,
     files: [],
     running: false,
   };
@@ -73,60 +80,28 @@ Rules:
     copySnippetBtn: document.getElementById("copy-snippet-btn"),
   };
 
-  function compressImage(file) {
-    return new Promise((resolve, reject) => {
-      if (!ALLOWED_TYPES.has(file.type)) {
-        reject(new Error(`Unsupported image type: ${file.type || "unknown"}`));
-        return;
-      }
-      const img = new Image();
-      const objectUrl = URL.createObjectURL(file);
-      img.onload = () => {
-        try {
-          let { width, height } = img;
-          if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-            if (width >= height) {
-              height = Math.round((height * MAX_DIMENSION) / width);
-              width = MAX_DIMENSION;
-            } else {
-              width = Math.round((width * MAX_DIMENSION) / height);
-              height = MAX_DIMENSION;
-            }
-          }
-          const canvas = document.createElement("canvas");
-          canvas.width = width;
-          canvas.height = height;
-          canvas.getContext("2d").drawImage(img, 0, 0, width, height);
-          canvas.toBlob(
-            (blob) => {
-              URL.revokeObjectURL(objectUrl);
-              if (!blob) {
-                reject(new Error("Compression failed."));
-                return;
-              }
-              resolve({ blob, previewUrl: URL.createObjectURL(blob), size: blob.size });
-            },
-            "image/jpeg",
-            JPEG_QUALITY
-          );
-        } catch (err) {
-          URL.revokeObjectURL(objectUrl);
-          reject(err);
-        }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        reject(new Error("Could not decode image."));
-      };
-      img.src = objectUrl;
-    });
+  function stageOriginalImage(file) {
+    if (!ALLOWED_TYPES.has(file.type)) {
+      throw new Error(`Unsupported image type: ${file.type || "unknown"}`);
+    }
+    if (file.size > state.maxSingleFileBytes) {
+      throw new Error(
+        `"${file.name || "image"}" (${formatByteCount(file.size)}) exceeds the ${formatByteCount(state.maxSingleFileBytes)} limit.`
+      );
+    }
+    return {
+      file,
+      name: file.name || "image.jpg",
+      previewUrl: URL.createObjectURL(file),
+      size: file.size,
+    };
   }
 
   async function addFiles(fileList) {
     els.testError.classList.add("hidden");
     for (const file of Array.from(fileList || [])) {
       try {
-        state.files.push(await compressImage(file));
+        state.files.push(stageOriginalImage(file));
       } catch (err) {
         els.testError.textContent = err.message || "Failed to process image.";
         els.testError.classList.remove("hidden");
@@ -147,7 +122,7 @@ Rules:
       foot.className = "preview-foot";
       const label = document.createElement("span");
       label.className = "mono";
-      label.textContent = `#${idx + 1} · ${Math.round(item.size / 1024)}KB`;
+      label.textContent = `#${idx + 1} · ${formatByteCount(item.size)}`;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn-mini";
@@ -162,7 +137,7 @@ Rules:
       els.testPreviewGrid.append(card);
     });
     const total = state.files.reduce((sum, f) => sum + f.size, 0);
-    els.testPayloadMeta.textContent = `${state.files.length} file${state.files.length === 1 ? "" : "s"} · ${Math.round(total / 1024)} KB / 4,500 KB`;
+    els.testPayloadMeta.textContent = `${state.files.length} file${state.files.length === 1 ? "" : "s"} · ${formatByteCount(total)} / ${formatByteCount(state.maxUploadBytes)}`;
   }
 
   function buildSnippet(tab) {
@@ -272,8 +247,8 @@ Rules:
       return;
     }
     const total = state.files.reduce((sum, f) => sum + f.size, 0);
-    if (total > MAX_TOTAL_BYTES) {
-      els.testError.textContent = "Total upload payload exceeds 4.5 MB limit.";
+    if (total > state.maxUploadBytes) {
+      els.testError.textContent = `Total upload payload exceeds ${formatByteCount(state.maxUploadBytes)} limit.`;
       els.testError.classList.remove("hidden");
       return;
     }
@@ -290,7 +265,7 @@ Rules:
       form.append("model", els.testModel.value || "gemini-auto");
       form.append("thinking", els.testThinking.checked ? "true" : "false");
       form.append("json_mode", els.testJsonMode.checked ? "true" : "false");
-      state.files.forEach((f, idx) => form.append("files", f.blob, `image_${idx + 1}.jpg`));
+      state.files.forEach((f) => form.append("files", f.file, f.name));
 
       const headers = adminHeaders();
       if (!state.adminToken && state.authRequired && !state.authenticated && els.testApiKey.value.trim()) {
@@ -333,13 +308,26 @@ Rules:
     els.snippetPre.textContent = buildSnippet(state.activeTab);
     setCookieMode("header");
     try {
-      const res = await fetch("/api/auth/status");
-      const data = await res.json();
+      const [authRes, healthRes] = await Promise.all([
+        fetch("/api/auth/status"),
+        fetch("/api/health").catch(() => null),
+      ]);
+      const data = await authRes.json();
       state.authRequired = Boolean(data.authRequired);
       state.authenticated = Boolean(data.authenticated);
+      if (healthRes && healthRes.ok) {
+        const health = await healthRes.json().catch(() => null);
+        if (health && typeof health.maxUploadBytes === "number" && health.maxUploadBytes > 0) {
+          state.maxUploadBytes = health.maxUploadBytes;
+        }
+        if (health && typeof health.maxSingleFileBytes === "number" && health.maxSingleFileBytes > 0) {
+          state.maxSingleFileBytes = health.maxSingleFileBytes;
+        }
+      }
     } catch {
       // Keep open default
     }
+    renderPreviews();
     renderView();
     refreshModels(false);
   }

@@ -158,6 +158,23 @@ def _is_https_request(request: Request) -> bool:
     return request.url.scheme == "https" or "https" in proto
 
 
+def _append_partitioned_cookie_attr(response: Response) -> None:
+    try:
+        cookie_prefix = f"{SESSION_COOKIE_NAME}=".encode("latin-1")
+        updated_raw = []
+        for k, v in response.raw_headers:
+            if (
+                k.lower() == b"set-cookie"
+                and v.lstrip().startswith(cookie_prefix)
+                and b"partitioned" not in v.lower()
+            ):
+                v = v + b"; Partitioned"
+            updated_raw.append((k, v))
+        response.raw_headers = updated_raw
+    except Exception:
+        pass
+
+
 def set_session_cookie(request: Request, response: Response, token: str) -> None:
     is_https = _is_https_request(request)
     response.set_cookie(
@@ -169,6 +186,8 @@ def set_session_cookie(request: Request, response: Response, token: str) -> None
         secure=is_https,
         path="/",
     )
+    if is_https:
+        _append_partitioned_cookie_attr(response)
 
 
 def clear_session_cookie(request: Request, response: Response) -> None:
@@ -180,3 +199,5 @@ def clear_session_cookie(request: Request, response: Response) -> None:
         secure=is_https,
         path="/",
     )
+    if is_https:
+        _append_partitioned_cookie_attr(response)

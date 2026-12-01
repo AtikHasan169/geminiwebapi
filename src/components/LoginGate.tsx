@@ -24,13 +24,19 @@ export function LoginGate({ onSuccess }: LoginGateProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }),
       });
-      const body = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        adminToken?: string;
-        detail?: string;
-      };
+      const rawText = await res.text();
+      let body: { ok?: boolean; adminToken?: string; detail?: string } = {};
+      try {
+        body = JSON.parse(rawText) as { ok?: boolean; adminToken?: string; detail?: string };
+      } catch {
+        // Non-JSON server response
+      }
       if (!res.ok) {
-        setError(body.detail || 'Invalid APP_PASSWORD.');
+        const fallback =
+          res.status >= 500
+            ? `Server error (${res.status}) while verifying login.`
+            : 'Invalid APP_PASSWORD.';
+        setError(body.detail || fallback);
         return;
       }
       setPassword('');

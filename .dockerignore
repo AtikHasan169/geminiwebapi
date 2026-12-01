@@ -1,0 +1,12 @@
+node_modules
+dist
+.git
+.gitignore
+.aistudio
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.env
+.env.local
+server.js

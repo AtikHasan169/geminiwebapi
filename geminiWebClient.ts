@@ -8,8 +8,14 @@ const DEFAULT_PUSH_ID = 'feeds/mcudyrk2a4khkz';
 const DEFAULT_METADATA = ['', '', '', null, null, null, null, null, null, ''];
 const MODEL_HEADER_KEY = 'x-goog-ext-525001261-jspb';
 const USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 const MAX_HEADER_SIZE = 256 * 1024; // Google Gemini sends large CSP frame-ancestors headers (>16KB)
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 32,
+  maxFreeSockets: 16,
+});
 
 export class GeminiWebError extends Error {
   statusCode: number;
@@ -49,37 +55,37 @@ export const THINKING_MODES_CATALOG: ThinkingModeMetadata[] = [
   {
     id: 'off',
     label: 'Off (Direct Fast)',
-    description: 'Disables extended reasoning (upstream flag 1) for lowest latency.',
+    description: 'Low/off reasoning effort (upstream wire level 1) for lowest latency.',
     upstreamFlag: 1,
   },
   {
     id: 'auto',
     label: 'Auto (Model Native)',
-    description: 'Uses each model’s native Gemini Web reasoning mode (flag 2 for Thinking/Pro, flag 1 for Flash).',
+    description: 'Uses each model’s native Gemini Web reasoning mode (level 2 for Thinking/Pro, level 1 for Flash).',
     upstreamFlag: 2,
   },
   {
     id: 'minimal',
     label: 'Minimal (Quick Check)',
-    description: 'Activates upstream Gemini Web reasoning (flag 2) with concise verification.',
-    upstreamFlag: 2,
+    description: 'Uses fast reasoning effort (upstream wire level 1) with concise verification.',
+    upstreamFlag: 1,
   },
   {
     id: 'low',
     label: 'Low (Fast Thinking)',
-    description: 'Activates upstream Gemini Web Flash-Thinking reasoning trace (flag 2).',
-    upstreamFlag: 2,
+    description: 'Maps to ntthanh2603 low effort (upstream wire level 1).',
+    upstreamFlag: 1,
   },
   {
     id: 'medium',
     label: 'Medium (Standard Thinking)',
-    description: 'Activates upstream multi-step reasoning trace (flag 2) on the target model.',
-    upstreamFlag: 2,
+    description: 'Maps to ntthanh2603 medium effort (upstream wire level 4).',
+    upstreamFlag: 4,
   },
   {
     id: 'high',
     label: 'High (Deep Think)',
-    description: 'Activates maximum upstream Gemini Web reasoning depth (flag 2) and full thought trace extraction.',
+    description: 'Maps to ntthanh2603 high effort (upstream wire level 2) with full thought summary extraction.',
     upstreamFlag: 2,
   },
 ];
@@ -128,28 +134,41 @@ interface GeminiSessionContext {
 }
 
 const GEMINI_UPLOAD_AUTH = 'Basic c2F2ZXM6cyNMdGhlNmxzd2F2b0RsN3J1d1U=';
-const UPLOAD_HOST_CLIENTS6 = 'https://push.clients6.google.com/upload/';
-const UPLOAD_HOST_FALLBACK = 'https://content-push.googleapis.com/upload';
+const UPLOAD_ENDPOINT_PRIMARY = 'https://content-push.googleapis.com/upload';
+const DEFAULT_ERROR_REPLIES = [
+  'I seem to be encountering an error. Can I try something else for you?',
+  'I encountered an error doing what you asked. Could you try again?',
+  "I'm having a hard time fulfilling your request. Can I help you with something else instead?",
+  'Something went wrong. Please try again.',
+  'Sorry, something went wrong. Please try your request again.',
+  'Something went wrong.',
+];
 
 function isTemporaryChatEnabled(): boolean {
   const raw = String(process.env.GEMINI_TEMPORARY ?? 'true').trim().toLowerCase();
   return !['0', 'false', 'no', 'off'].includes(raw);
 }
 
-function makeSapisidHash(jar: Map<string, string>): string | null {
-  const sapisid = (
-    jar.get('SAPISID') ||
-    jar.get('__Secure-3PAPISID') ||
-    jar.get('__Secure-1PAPISID') ||
-    ''
-  ).trim();
-  if (!sapisid) return null;
-  const ts = Math.floor(Date.now() / 1000);
-  const digest = crypto
-    .createHash('sha1')
-    .update(`${ts} ${sapisid} https://gemini.google.com`, 'utf8')
-    .digest('hex');
-  return `SAPISIDHASH ${ts}_${digest}`;
+function getFirstResponseTimeoutMs(extendedThinking: boolean): number {
+  const raw = process.env.GEMINI_FIRST_RESPONSE_TIMEOUT_SECONDS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed * 1000);
+    }
+  }
+  return extendedThinking ? 35_000 : 20_000;
+}
+
+function getStreamIdleTimeoutMs(): number {
+  const raw = process.env.GEMINI_STREAM_IDLE_TIMEOUT_SECONDS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed * 1000);
+    }
+  }
+  return 15_000;
 }
 
 interface HttpResponseData {
@@ -295,14 +314,6 @@ function buildCookieJarFromInput(input: CookieCredentialsInput): Map<string, str
   return jar;
 }
 
-const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({
-  keepAlive: true,
-  keepAliveMsecs: 30_000,
-  maxSockets: 32,
-  maxFreeSockets: 16,
-  timeout: 60_000,
-});
-
 const SESSION_CACHE_TTL_MS = 20 * 60 * 1000;
 const RAW_MODELS_CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -327,7 +338,7 @@ function getCredentialsKey(creds: CookieCredentialsInput): string {
 function httpsRequestRaw(
   rawUrl: string,
   options: {
-    method: 'GET' | 'POST';
+    method: 'GET' | 'POST' | 'OPTIONS';
     headers?: Record<string, string>;
     body?: string | Buffer;
     jar: Map<string, string>;
@@ -367,7 +378,7 @@ function httpsRequestRaw(
           path: `${parsed.pathname}${parsed.search}`,
           method: options.method,
           headers,
-          agent: KEEP_ALIVE_HTTPS_AGENT,
+          agent: parsed.protocol === 'https:' ? KEEP_ALIVE_HTTPS_AGENT : undefined,
           maxHeaderSize: MAX_HEADER_SIZE,
           timeout: timeoutMs,
         },
@@ -431,7 +442,7 @@ function parseStreamingFrames(rawText: string): unknown[] {
     if (!match) break;
 
     const unitLen = Number(match[1]);
-    const payloadStart = pos + match[1].length;
+    const payloadStart = pos + match[0].length;
     if (!Number.isFinite(unitLen) || unitLen <= 0 || payloadStart + unitLen > len) {
       break;
     }
@@ -497,32 +508,21 @@ function buildModelHeader(
   extendedThinking: boolean,
   thinkWireOverride?: number,
 ): Record<string, string> {
-  void clientSessionId;
   const thinkWire =
     typeof thinkWireOverride === 'number' ? thinkWireOverride : extendedThinking ? 2 : 1;
-  // zexadev/gemini-web2api-go (gemini.go line 535):
-  // Fixed 17-element JSPB array where array index N maps strictly to Protobuf field N+1.
-  // Index 4 = hexID, Index 11 = 1 (always fixed), Index 14 = mode, Index 15 = thinkWire,
-  // Index 16 = fresh per-request UUID.
-  const headerArr: unknown[] = [
-    1,
-    null,
-    null,
-    null,
-    model.modelId,
-    null,
-    null,
-    0,
-    [4, 5, 6, 8],
-    null,
-    null,
-    1,
-    null,
-    null,
-    model.modelNumber,
-    thinkWire,
-    crypto.randomUUID(),
-  ];
+  const capField = model.capacityField === 13 ? 13 : 12;
+  const capVal = model.capacity || 1;
+  const offset = capField - 12;
+  const headerArr: unknown[] = new Array(17 + offset).fill(null);
+  headerArr[0] = 1;
+  headerArr[4] = model.modelId;
+  headerArr[7] = 0;
+  headerArr[8] = [4, 5, 6, 8];
+  // CapacityField is a one-based protocol field number (12 or 13).
+  headerArr[capField - 1] = capVal;
+  headerArr[14 + offset] = model.modelNumber;
+  headerArr[15 + offset] = thinkWire;
+  headerArr[16 + offset] = clientSessionId || crypto.randomUUID().toUpperCase();
   return {
     [MODEL_HEADER_KEY]: JSON.stringify(headerArr),
     'x-goog-ext-73010989-jspb': '[0]',
@@ -658,8 +658,8 @@ const ALL_PROTOCOLS: Array<'multipart' | 'openai' | 'claude' | 'gemini'> = [
 const ALL_THINKING_MODES: ThinkingMode[] = ['off', 'auto', 'minimal', 'low', 'medium', 'high'];
 
 /**
- * Real Gemini Web upstream model identifiers from zexadev/gemini-web2api-go (Nov 2026 protocol).
- * Includes full backward-compatible aliases so existing API callers and UI presets route to live hex IDs.
+ * Static fallback catalog used when cookies are not yet configured or otAQ7b returns empty.
+ * When live models are discovered from otAQ7b (ntthanh2603 protocol), live account models always take precedence.
  */
 export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
   {
@@ -667,7 +667,7 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
     modelName: 'gemini-3.6-flash',
     displayName: 'Gemini 3.6 Flash',
     description:
-      'Balanced default multimodal Flash model on Gemini Web (zexadev Nov 2026 upstream ID fbb127bbb056c959, mode #1).',
+      'Fallback Flash model profile (live otAQ7b account models take priority when cookies are connected).',
     capacity: 1,
     capacityField: 12,
     modelNumber: 1,
@@ -676,11 +676,24 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
       'fbb127bbb056c959',
       'gemini-3.6-flash',
       '3.6-flash',
-      // NOTE: 'gemini-2.5-flash' / '2.5-flash' live only on the
-      // compat entry below — first-match shadowing (see server).
+      'gemini-2.5-flash',
+      '2.5-flash',
       'flash',
       'gemini-flash',
     ],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'fbb127bbb056c959',
+    modelName: 'gemini-auto',
+    displayName: 'Gemini Auto',
+    description:
+      'Adaptive Gemini Web router (fast direct mode by default; uses account Auto model when available via otAQ7b).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: ['gemini-auto', 'auto', 'default'],
     liveDiscovered: false,
   },
   {
@@ -722,8 +735,9 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
       '3.8-flash',
       'gemini-3.7-flash',
       '3.7-flash',
-      // NOTE: 'gemini-3.0-flash' / '3.0-flash' / 'gemini-3-flash'
-      // live only on the compat entry below (first-match shadowing).
+      'gemini-3.0-flash',
+      '3.0-flash',
+      'gemini-3-flash',
       'gemini-2.5-flash-thinking',
       '2.5-flash-thinking',
       'thinking',
@@ -748,8 +762,8 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
       'neon',
       'gemini-3.1-pro',
       '3.1-pro',
-      // NOTE: 'gemini-2.5-pro' / '2.5-pro' live only on the compat
-      // entry below (first-match shadowing).
+      'gemini-2.5-pro',
+      '2.5-pro',
       'pro',
       'gemini-pro',
       'gemini-3.0-flash-thinking',
@@ -776,8 +790,9 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
       'gemini-4-argon',
       '4-argon',
       'argon',
-      // NOTE: 'gemini-3.0-pro' / '3.0-pro' / 'gemini-3-pro' live only
-      // on the compat entry below (first-match shadowing).
+      'gemini-3.0-pro',
+      '3.0-pro',
+      'gemini-3-pro',
       'gemini-deep-research',
       'deep-research',
     ],
@@ -832,46 +847,6 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
     modelNumber: 8,
     isAvailable: true,
     aliases: ['gemini-3.0-pro', '3.0-pro', 'gemini-3-pro'],
-    liveDiscovered: false,
-  },
-  {
-    // Live-discovered friendly IDs from the Gemini website's own
-    // picker, pinned with their real upstream hexes (verified
-    // against live /api/models 2026-12-01). See the matching entries
-    // in api/gemini_service.py for why they must be pinned.
-    modelId: '56fdd199312815e2',
-    modelName: 'gemini-everyday-help',
-    displayName: 'Everyday help',
-    description: 'Live Gemini Web picker entry (upstream ID 56fdd199312815e2, mode #1).',
-    capacity: 1,
-    capacityField: 12,
-    modelNumber: 1,
-    isAvailable: true,
-    aliases: ['gemini-everyday-help'],
-    liveDiscovered: false,
-  },
-  {
-    modelId: 'e6fa609c3fa255c0',
-    modelName: 'gemini-deeper-analysis-neon',
-    displayName: 'Deeper analysis',
-    description: 'Live Gemini Web picker entry (upstream ID e6fa609c3fa255c0, mode #3).',
-    capacity: 2,
-    capacityField: 12,
-    modelNumber: 3,
-    isAvailable: true,
-    aliases: ['gemini-deeper-analysis-neon'],
-    liveDiscovered: false,
-  },
-  {
-    modelId: '95a4c0abcba24364',
-    modelName: 'gemini-code-and-complex-work-carbon',
-    displayName: 'Code and complex work',
-    description: 'Live Gemini Web picker entry (upstream ID 95a4c0abcba24364, mode #8).',
-    capacity: 2,
-    capacityField: 12,
-    modelNumber: 8,
-    isAvailable: true,
-    aliases: ['gemini-code-and-complex-work-carbon'],
     liveDiscovered: false,
   },
 ];
@@ -955,6 +930,29 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
     });
   }
 
+  if (list.length > 0) {
+    if (!seenNames.has('gemini-auto')) {
+      const primary = list[0];
+      list.push({
+        id: 'gemini-auto',
+        displayName: 'Gemini Auto (Fast Router)',
+        category: 'other',
+        supportsThinking: true,
+        thinkingModes: ALL_THINKING_MODES,
+        defaultThinkingMode: 'off',
+        upstreamModelId: primary.upstreamModelId,
+        modelNumber: primary.modelNumber,
+        liveDiscovered: primary.liveDiscovered,
+        supportsVision: true,
+        protocols: ALL_PROTOCOLS,
+        isAvailable: primary.isAvailable,
+        isAlias: true,
+        description: `Routes automatically via ${primary.displayName} (fast direct mode unless deeper thinking is requested).`,
+      });
+    }
+    return list;
+  }
+
   for (const catalogModel of REAL_GEMINI_WEB_MODELS) {
     const key = catalogModel.modelName.toLowerCase();
     if (seenNames.has(key)) continue;
@@ -985,19 +983,26 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
 }
 
 function mergeCandidatePool(liveModels: DiscoveredModel[]): DiscoveredModel[] {
-  const pool: DiscoveredModel[] = [...REAL_GEMINI_WEB_MODELS];
-  const seenIds = new Set(pool.map((m) => m.modelId.toLowerCase()));
-  const seenNames = new Set(pool.map((m) => m.modelName.toLowerCase()));
-  for (const live of liveModels) {
-    const lid = live.modelId.toLowerCase();
-    const lname = live.modelName.toLowerCase();
-    if (lid && !seenIds.has(lid) && !seenNames.has(lname)) {
-      pool.push(live);
-      seenIds.add(lid);
-      seenNames.add(lname);
-    }
+  // ntthanh2603 protocol: prefer live otAQ7b account models whenever discovered,
+  // and only use static fallback models when live discovery returned nothing.
+  if (liveModels.length > 0) {
+    return liveModels;
   }
-  return pool;
+  return REAL_GEMINI_WEB_MODELS.map((m) => ({ ...m }));
+}
+
+function resolveWireThinkingLevel(mode: ThinkingMode, isNaturallyThinking: boolean, reqRaw: string): number {
+  if (mode === 'off' || mode === 'low' || mode === 'minimal') {
+    return 1;
+  }
+  if (mode === 'medium') {
+    return 4;
+  }
+  if (mode === 'high') {
+    return 2;
+  }
+  // auto
+  return isNaturallyThinking || reqRaw.includes('thinking') ? 2 : 1;
 }
 
 function selectTargetModel(
@@ -1010,69 +1015,89 @@ function selectTargetModel(
   label: string;
   extendedThinking: boolean;
   thinkingMode: ThinkingMode;
+  thinkWire: number;
 } {
   const pool = mergeCandidatePool(liveModels);
   const available = pool.filter((m) => m.isAvailable);
   const candidates = available.length > 0 ? available : pool;
 
   const reqRaw = (requestedModel || '').trim().toLowerCase();
+  const lookup = reqRaw === 'gemini-advanced' ? 'gemini-pro' : reqRaw;
   const resolvedMode = normalizeThinkingMode(thinkingModeInput, legacyThinkingFlag);
 
   let matched: DiscoveredModel | undefined;
 
-  if (!reqRaw || reqRaw === 'default' || reqRaw === 'auto' || reqRaw === 'gemini-auto') {
-    matched = candidates[0];
+  if (!lookup || lookup === 'default' || lookup === 'auto' || lookup === 'gemini-auto') {
+    matched =
+      candidates.find((m) => m.modelName.toLowerCase() === 'gemini-auto') || candidates[0];
   } else {
-    matched = candidates.find(
-      (m) =>
-        m.modelName.toLowerCase() === reqRaw ||
-        m.modelId.toLowerCase() === reqRaw ||
-        m.aliases.includes(reqRaw),
-    );
+    // 1. Canonical name / modelId precedence (ntthanh2603 resolveGeminiModel)
+    matched =
+      candidates.find(
+        (m) => m.modelName.toLowerCase() === lookup || m.modelId.toLowerCase() === lookup,
+      ) || candidates.find((m) => m.aliases.includes(lookup));
 
+    // 2. Normalized & fuzzy category fallback across live account models (preserves backward-compatible aliases)
     if (!matched) {
-      const normalized = reqRaw.replace(/-thinking$/, '');
+      const normalized = lookup.replace(/-thinking$/, '');
       matched =
         candidates.find(
           (m) =>
             m.modelName.toLowerCase() === normalized ||
             m.aliases.includes(normalized) ||
-            `${m.modelName} ${m.displayName}`.toLowerCase().includes(reqRaw),
+            `${m.modelName} ${m.displayName}`.toLowerCase().includes(lookup),
         ) ||
         candidates.find((m) =>
           `${m.modelName} ${m.displayName}`.toLowerCase().includes(normalized),
         );
     }
+
+    if (!matched) {
+      if (lookup.includes('lite')) {
+        matched = candidates.find((m) =>
+          `${m.modelName} ${m.displayName}`.toLowerCase().includes('lite'),
+        );
+      } else if (lookup.includes('pro') || lookup.includes('neon') || lookup.includes('carbon') || lookup.includes('argon')) {
+        matched =
+          candidates.find((m) => classifyModelCategory(`${m.modelName} ${m.displayName}`) === 'pro') ||
+          candidates.find((m) => classifyModelCategory(`${m.modelName} ${m.displayName}`) === 'research');
+      } else if (lookup.includes('thinking')) {
+        matched =
+          candidates.find((m) => classifyModelCategory(`${m.modelName} ${m.displayName}`) === 'thinking') ||
+          candidates.find((m) => classifyModelCategory(`${m.modelName} ${m.displayName}`) === 'pro');
+      } else if (lookup.includes('flash') || lookup.includes('hydrogen')) {
+        matched =
+          candidates.find((m) => classifyModelCategory(`${m.modelName} ${m.displayName}`) === 'flash') ||
+          candidates[0];
+      }
+    }
   }
 
   let selected = matched || candidates[0] || REAL_GEMINI_WEB_MODELS[0];
   const hay = `${selected.modelName} ${selected.displayName}`.toLowerCase();
+  const isAutoModel = hay.includes('auto');
   const isFlashWithoutThinking = hay.includes('flash') && !hay.includes('thinking');
   const isNaturallyThinkingModel =
     !isFlashWithoutThinking &&
-    (hay.includes('thinking') || hay.includes('pro') || hay.includes('research') || selected.modelNumber >= 2);
+    !isAutoModel &&
+    (hay.includes('thinking') ||
+      hay.includes('reasoning') ||
+      hay.includes('pro') ||
+      hay.includes('neon') ||
+      hay.includes('research') ||
+      hay.includes('carbon') ||
+      hay.includes('argon'));
 
-  let extendedThinking = false;
-  if (resolvedMode === 'off') {
-    extendedThinking = false;
-  } else if (resolvedMode === 'auto') {
-    extendedThinking = isNaturallyThinkingModel || reqRaw.includes('thinking');
-  } else if (resolvedMode === 'minimal' || resolvedMode === 'low') {
-    extendedThinking = true;
-    // If user requested low/fast thinking on a generic default, prefer a Flash-Thinking model if live-discovered
-    if (!reqRaw || reqRaw === 'auto' || reqRaw === 'gemini-auto') {
+  if (resolvedMode === 'low' || resolvedMode === 'minimal') {
+    if (!lookup || lookup === 'auto' || lookup === 'gemini-auto') {
       const flashThinking = candidates.find((m) => {
         const h = `${m.modelName} ${m.displayName}`.toLowerCase();
         return h.includes('flash') && h.includes('thinking');
       });
       if (flashThinking) selected = flashThinking;
     }
-  } else if (resolvedMode === 'medium') {
-    extendedThinking = true;
   } else if (resolvedMode === 'high') {
-    extendedThinking = true;
-    // If user didn't lock a specific model (or asked for generic thinking), route to best Thinking/Pro model
-    if (!reqRaw || reqRaw === 'auto' || reqRaw === 'gemini-auto' || reqRaw === 'thinking' || reqRaw === 'gemini-thinking') {
+    if (!lookup || lookup === 'auto' || lookup === 'gemini-auto' || lookup === 'thinking' || lookup === 'gemini-thinking') {
       const deepModel =
         candidates.find((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('thinking')) ||
         candidates.find((m) => `${m.modelName} ${m.displayName}`.toLowerCase().includes('pro'));
@@ -1080,11 +1105,15 @@ function selectTargetModel(
     }
   }
 
+  const thinkWire = resolveWireThinkingLevel(resolvedMode, isNaturallyThinkingModel, lookup);
+  const extendedThinking = thinkWire !== 1;
+
   return {
     selected,
     label: selected.modelName,
     extendedThinking,
     thinkingMode: resolvedMode,
+    thinkWire,
   };
 }
 
@@ -1218,15 +1247,26 @@ async function initSessionFromCredentials(
   }
 
   const navHeaders: Record<string, string> = {
-    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-    'Sec-Fetch-Dest': 'document',
-    'Sec-Fetch-Mode': 'navigate',
-    'Sec-Fetch-Site': 'none',
-    'Upgrade-Insecure-Requests': '1',
+    Accept:
+      'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+    'Cache-Control': 'max-age=0',
+    Origin: 'https://gemini.google.com',
+    Referer: 'https://gemini.google.com/',
+    'X-Same-Domain': '1',
   };
 
+  // ntthanh2603 warmup: if NID is absent, touch google.com and gemini.google.com/?hl=en first
+  if (!jar.has('NID')) {
+    await httpsRequestRaw('https://www.google.com/', {
+      method: 'GET',
+      jar,
+      headers: navHeaders,
+      timeoutMs: 12_000,
+    }).catch(() => {});
+  }
+
   const tryInitSlot = async (slot: string) =>
-    httpsRequestRaw(buildGeminiUrl('/app', slot), {
+    httpsRequestRaw(`${buildGeminiUrl('/app', slot)}?hl=en`, {
       method: 'GET',
       jar,
       headers: navHeaders,
@@ -1243,31 +1283,8 @@ async function initSessionFromCredentials(
   }
 
   let accessToken = extractSnlm0eToken(res.body);
-  if (!accessToken) {
-    const rotateJar = new Map<string, string>();
-    for (const k of ['__Secure-1PSID', '__Secure-1PSIDTS']) {
-      const v = jar.get(k);
-      if (v) rotateJar.set(k, v);
-    }
-    await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
-      method: 'POST',
-      jar: rotateJar,
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: 'https://accounts.google.com',
-      },
-      body: '[000,"-0000000000000000000"]',
-      timeoutMs: 15_000,
-    }).catch(() => {});
-    for (const [k, v] of rotateJar.entries()) {
-      if (k && v) jar.set(k, v);
-    }
 
-    res = await tryInitSlot(authUser);
-    accessToken = extractSnlm0eToken(res.body);
-  }
-
-  // Probe multi-account slots (/u/0, /u/1, /u/2) if authUser was not explicitly set
+  // Probe multi-account slots (/u/0, /u/1, /u/2) BEFORE any fallback
   if (!accessToken && !authUser) {
     for (const candidateSlot of ['0', '1', '2']) {
       try {
@@ -1283,6 +1300,18 @@ async function initSessionFromCredentials(
         // Continue probing next slot
       }
     }
+  }
+
+  // Warm gemini.google.com/?hl=en once before trying RotateCookies if SNlM0e is still missing
+  if (!accessToken) {
+    await httpsRequestRaw('https://gemini.google.com/?hl=en', {
+      method: 'GET',
+      jar,
+      headers: navHeaders,
+      timeoutMs: 15_000,
+    }).catch(() => {});
+    res = await tryInitSlot(authUser);
+    accessToken = extractSnlm0eToken(res.body);
   }
 
   if (!accessToken) {
@@ -1328,43 +1357,13 @@ function getRotatedCredentials(
 export async function rotateGoogleSessionCookies(input: CookieCredentialsInput): Promise<{
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
-  const jar = buildCookieJarFromInput(input);
-  if (!jar.get('__Secure-1PSID')) {
-    throw new GeminiWebError(
-      'Missing __Secure-1PSID in stored Google cookies.',
-      400,
-      'COOKIES_INVALID',
-    );
-  }
-
-  // Proactively call RotateCookies with only 1PSID & 1PSIDTS (zexadev rotate.go) before verifying SNlM0e on /app
-  const rotateJar = new Map<string, string>();
-  for (const k of ['__Secure-1PSID', '__Secure-1PSIDTS']) {
-    const v = jar.get(k);
-    if (v) rotateJar.set(k, v);
-  }
-  await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
-    method: 'POST',
-    jar: rotateJar,
-    headers: {
-      'Content-Type': 'application/json',
-      Origin: 'https://accounts.google.com',
-    },
-    body: '[000,"-0000000000000000000"]',
-    timeoutMs: 15_000,
-  }).catch(() => {});
-  for (const [k, v] of rotateJar.entries()) {
-    if (k && v) jar.set(k, v);
-  }
-
-  const refreshedInput: CookieCredentialsInput = {
-    cookieHeader: input.cookieHeader ? formatCookieHeader(jar) : undefined,
-    psid: jar.get('__Secure-1PSID') || input.psid,
-    psidts: jar.get('__Secure-1PSIDTS') || input.psidts,
-    authUser: input.authUser,
-  };
-
-  const ctx = await initSessionFromCredentials(refreshedInput);
+  // ntthanh2603 refreshSessionHealth pattern: validate /app (SNlM0e) FIRST and passively adopt
+  // any Set-Cookie headers. Never blindly call RotateCookies when the session is already healthy.
+  const ctx = await initSessionFromCredentials(input);
+  sessionCache.set(getCredentialsKey(input), {
+    fetchedAt: Date.now(),
+    ctx: { ...ctx, cookies: new Map(ctx.cookies) },
+  });
   return {
     rotatedCookies: getRotatedCredentials(ctx, input),
   };
@@ -1443,6 +1442,28 @@ export async function discoverGeminiAccountModels(input: CookieCredentialsInput)
   };
 }
 
+export async function prewarmGeminiSession(input: CookieCredentialsInput): Promise<void> {
+  const { ctx, cacheKey } = await getOrInitSession(input, false);
+  const cachedModels = rawModelsCache.get(cacheKey);
+  if (!cachedModels || Date.now() - cachedModels.fetchedAt >= RAW_MODELS_CACHE_TTL_MS) {
+    const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
+    const parsed = parseModelsFromBatchExec(statusRes.body);
+    if (parsed.models.length > 0) {
+      rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
+    }
+  }
+}
+
+function validateUploadUrl(rawUrl: string, endpoint: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const base = new URL(endpoint);
+    return u.protocol === 'https:' && u.hostname.toLowerCase() === base.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 async function uploadImageToGemini(
   ctx: GeminiSessionContext,
   file: UploadedImageInput,
@@ -1451,89 +1472,78 @@ async function uploadImageToGemini(
   const mimeType = file.mimeType || 'image/jpeg';
   const sizeStr = String(file.buffer.byteLength);
 
-  const clients6StartUrl =
-    ctx.authUser && ctx.authUser !== '0'
-      ? `${UPLOAD_HOST_CLIENTS6}?authuser=${encodeURIComponent(ctx.authUser)}`
-      : UPLOAD_HOST_CLIENTS6;
-
-  const baseHeaders: Record<string, string> = {
+  // ntthanh2603 resumable upload against https://content-push.googleapis.com/upload
+  const uploadHeaders: Record<string, string> = {
+    Accept: '*/*',
+    Authorization: GEMINI_UPLOAD_AUTH,
+    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
     Origin: 'https://gemini.google.com',
     Referer: 'https://gemini.google.com/',
-    'X-Tenant-Id': 'bard-storage',
     'Push-ID': ctx.pushId || DEFAULT_PUSH_ID,
-    Accept: '*/*',
-    'Sec-CH-UA': '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
-    'Sec-CH-UA-Mobile': '?0',
-    'Sec-CH-UA-Platform': '"Windows"',
-    'Sec-Fetch-Site': 'same-site',
-    'Sec-Fetch-Mode': 'cors',
-    'Sec-Fetch-Dest': 'empty',
+    'X-Goog-Upload-Command': 'start',
+    'X-Goog-Upload-Header-Content-Length': sizeStr,
+    'X-Goog-Upload-Protocol': 'resumable',
+    'X-Tenant-Id': 'bard-storage',
   };
-  if (ctx.pctx) {
-    baseHeaders['X-Client-Pctx'] = ctx.pctx;
-  }
 
-  for (const [startUrl, includeBasicAuth] of [
-    [clients6StartUrl, false],
-    [UPLOAD_HOST_FALLBACK, true],
-  ] as const) {
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
       const startHeaders: Record<string, string> = {
-        ...baseHeaders,
-        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-        'X-Goog-Upload-Command': 'start',
-        'X-Goog-Upload-Protocol': 'resumable',
-        'X-Goog-Upload-Header-Content-Length': sizeStr,
+        ...uploadHeaders,
+        Size: sizeStr,
       };
-      if (includeBasicAuth) {
-        startHeaders.Authorization = GEMINI_UPLOAD_AUTH;
-        startHeaders.Size = sizeStr;
-      }
-
-      const startRes = await httpsRequestRaw(startUrl, {
+      const startRes = await httpsRequestRaw(UPLOAD_ENDPOINT_PRIMARY, {
         method: 'POST',
         jar: ctx.cookies,
         headers: startHeaders,
         body: Buffer.from(`File name: ${safeName}`, 'utf8'),
-        timeoutMs: 30_000,
+        timeoutMs: 20_000,
       });
+      lastStatus = startRes.statusCode;
 
       const uploadUrlHeader = startRes.headers['x-goog-upload-url'];
       const uploadUrl = Array.isArray(uploadUrlHeader)
         ? uploadUrlHeader[0]?.trim()
         : uploadUrlHeader?.trim();
 
-      if (startRes.statusCode >= 200 && startRes.statusCode < 300 && uploadUrl) {
-        const finalHeaders: Record<string, string> = {
-          ...baseHeaders,
-          'Content-Type': includeBasicAuth
-            ? mimeType
-            : 'application/x-www-form-urlencoded;charset=utf-8',
-          'X-Goog-Upload-Command': 'upload, finalize',
-          'X-Goog-Upload-Offset': '0',
-        };
-        if (includeBasicAuth) {
-          finalHeaders.Authorization = GEMINI_UPLOAD_AUTH;
-        }
-
+      if (
+        startRes.statusCode >= 200 &&
+        startRes.statusCode < 300 &&
+        uploadUrl &&
+        validateUploadUrl(uploadUrl, UPLOAD_ENDPOINT_PRIMARY)
+      ) {
         const finRes = await httpsRequestRaw(uploadUrl, {
           method: 'POST',
           jar: ctx.cookies,
-          headers: finalHeaders,
+          headers: {
+            ...startHeaders,
+            'Content-Type': mimeType,
+            'X-Goog-Upload-Command': 'upload, finalize',
+            'X-Goog-Upload-Offset': '0',
+          },
           body: file.buffer,
           timeoutMs: 45_000,
         });
+        lastStatus = finRes.statusCode;
         const ref = finRes.body.trim();
-        if (finRes.statusCode >= 200 && finRes.statusCode < 300 && ref.startsWith('/')) {
+        if (finRes.statusCode >= 200 && finRes.statusCode < 300 && ref) {
           return { ref, safeName, mimeType };
         }
       }
+
+      if (![408, 425, 429, 500, 502, 503, 504].includes(lastStatus)) {
+        break;
+      }
     } catch {
-      // Try next upload endpoint
+      // Retry transient upload network failures
+    }
+    if (attempt < 3) {
+      await new Promise((r) => setTimeout(r, 400 * attempt));
     }
   }
 
-  // Fallback: Authenticated multipart upload
+  // Fallback: Authenticated multipart upload to content-push.googleapis.com/upload
   const boundary = `----GeminiBoundary${crypto.randomBytes(12).toString('hex')}`;
   const headerPart = Buffer.from(
     `--${boundary}\r\n` +
@@ -1544,12 +1554,16 @@ async function uploadImageToGemini(
   const footerPart = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
   const multipartBody = Buffer.concat([headerPart, file.buffer, footerPart]);
 
-  const res = await httpsRequestRaw(UPLOAD_HOST_FALLBACK, {
+  const res = await httpsRequestRaw(UPLOAD_ENDPOINT_PRIMARY, {
     method: 'POST',
     jar: ctx.cookies,
     headers: {
-      ...baseHeaders,
+      Accept: '*/*',
       Authorization: GEMINI_UPLOAD_AUTH,
+      Origin: 'https://gemini.google.com',
+      Referer: 'https://gemini.google.com/',
+      'Push-ID': ctx.pushId || DEFAULT_PUSH_ID,
+      'X-Tenant-Id': 'bard-storage',
       'Content-Type': `multipart/form-data; boundary=${boundary}`,
     },
     body: multipartBody,
@@ -1558,7 +1572,7 @@ async function uploadImageToGemini(
 
   if (res.statusCode < 200 || res.statusCode >= 300 || !res.body.trim()) {
     throw new GeminiWebError(
-      `Failed to upload image "${safeName}" to Gemini (${res.statusCode}).`,
+      `Failed to upload image "${safeName}" to Gemini (${res.statusCode || lastStatus}).`,
       502,
       'UPLOAD_FAILED',
     );
@@ -1567,67 +1581,96 @@ async function uploadImageToGemini(
   return { ref: res.body.trim(), safeName, mimeType };
 }
 
-function inspectStreamProgress(rawText: string): {
-  sawDone: boolean;
-  sawError: boolean;
-  hasAnswer: boolean;
-} {
-  const frames = parseStreamingFrames(rawText);
-  let sawDone = false;
-  let sawError = false;
-  let hasAnswer = false;
+function extractBardError(value: unknown): { found: boolean; codes: number[] } {
+  const codes: number[] = [];
+  let found = false;
+  const walk = (node: unknown) => {
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+    } else if (typeof node === 'string') {
+      if (node.includes('BardErrorInfo')) found = true;
+    } else if (typeof node === 'number' && Number.isInteger(node)) {
+      codes.push(node);
+    }
+  };
+  walk(value);
+  return { found, codes };
+}
 
-  for (const part of frames) {
-    if (!Array.isArray(part) || part.length === 0) continue;
-    if (part[0] === 'e') {
-      sawDone = true;
+function isCannedErrorReply(text: string): boolean {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed) return false;
+  return DEFAULT_ERROR_REPLIES.some((r) => r.trim().toLowerCase() === trimmed);
+}
+
+function extractRequestRejection(item: unknown[]): number | null {
+  if (item.length < 6) return null;
+  if (item[0] !== 'wrb.fr' || item[2] !== null) return null;
+  const status = item[5];
+  if (!Array.isArray(status) || status.length === 0) return null;
+  const code = status[0];
+  if (typeof code === 'number' && Number.isInteger(code) && code > 0) {
+    return code;
+  }
+  return null;
+}
+
+interface StreamSignals {
+  finished: boolean;
+  sawAnswer: boolean;
+  bardErr: string | null;
+  rejectCode: number | null;
+}
+
+function inspectFrameLine(rawLine: string, signals: StreamSignals): void {
+  const line = rawLine.trim().replace(/^\)\]\}'/, '').trim();
+  if (!line.startsWith('[')) return;
+  let root: unknown;
+  try {
+    root = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(root)) return;
+
+  for (const item of root) {
+    if (!Array.isArray(item) || item.length === 0) continue;
+    if (item[0] === 'e') {
+      signals.finished = true;
       continue;
     }
-
-    const part5 = part[5];
-    if (
-      Array.isArray(part5) &&
-      Array.isArray(part5[2]) &&
-      Array.isArray(part5[2][0]) &&
-      Array.isArray(part5[2][0][1]) &&
-      typeof part5[2][0][1][0] === 'number'
-    ) {
-      sawError = true;
+    const bardInfo = extractBardError(item);
+    if (bardInfo.found) {
+      signals.bardErr =
+        bardInfo.codes.length > 0
+          ? `Google Gemini Web returned an error (BardErrorInfo code [${bardInfo.codes.join(', ')}]).`
+          : 'Google Gemini Web returned a BardErrorInfo block.';
       continue;
     }
-
-    const innerStr = part[2];
-    if (typeof innerStr !== 'string' || !innerStr) continue;
-    let partJson: unknown;
+    const rejectCode = extractRequestRejection(item);
+    if (rejectCode !== null) {
+      signals.rejectCode = rejectCode;
+      continue;
+    }
+    if (item.length < 3 || typeof item[2] !== 'string') continue;
+    let payload: unknown;
     try {
-      partJson = JSON.parse(innerStr);
+      payload = JSON.parse(item[2]);
     } catch {
       continue;
     }
-
-    if (partJson && typeof partJson === 'object' && !Array.isArray(partJson)) {
-      const field7 = (partJson as Record<string, unknown>)['7'];
-      if (Array.isArray(field7) && typeof field7[0] === 'string' && field7[0].trim()) {
-        hasAnswer = true;
+    if (Array.isArray(payload)) {
+      if (Array.isArray(payload[4]) && payload[4].length > 0) {
+        signals.sawAnswer = true;
       }
-      continue;
-    }
-
-    if (!Array.isArray(partJson)) continue;
-    const candidates = partJson[4];
-    if (!Array.isArray(candidates) || candidates.length === 0) continue;
-    const firstCand = candidates[0];
-    if (!Array.isArray(firstCand)) continue;
-    if (
-      Array.isArray(firstCand[1]) &&
-      typeof firstCand[1][0] === 'string' &&
-      firstCand[1][0].trim()
-    ) {
-      hasAnswer = true;
+      const fields = payload[2];
+      if (fields && typeof fields === 'object' && !Array.isArray(fields) && '7' in fields) {
+        signals.sawAnswer = true;
+      }
+    } else if (payload && typeof payload === 'object' && '7' in payload) {
+      signals.sawAnswer = true;
     }
   }
-
-  return { sawDone, sawError, hasAnswer };
 }
 
 function httpsStreamGenerateRaw(
@@ -1641,7 +1684,7 @@ function httpsStreamGenerateRaw(
   },
 ): Promise<HttpResponseData> {
   const firstResponseTimeoutMs = options.firstResponseTimeoutMs ?? 45_000;
-  const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 10_000;
+  const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 15_000;
 
   return new Promise((resolve, reject) => {
     const parsed = new URL(rawUrl);
@@ -1659,8 +1702,15 @@ function httpsStreamGenerateRaw(
     headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
 
     let settled = false;
-    let hasAnswer = false;
+    const signals: StreamSignals = {
+      finished: false,
+      sawAnswer: false,
+      bardErr: null,
+      rejectCode: null,
+    };
     const chunks: Buffer[] = [];
+    let fullBuf = Buffer.alloc(0);
+    let scanOffset = 0;
     let statusCode = 0;
     let respHeaders: http.IncomingHttpHeaders = {};
     let idleTimer: NodeJS.Timeout | null = null;
@@ -1677,14 +1727,16 @@ function httpsStreamGenerateRaw(
       settled = true;
       clearTimer();
       try {
-        res?.destroy();
+        if (res && !res.complete) {
+          res.destroy();
+        }
       } catch {
         // ignore
       }
       resolve({
         statusCode,
         headers: respHeaders,
-        body: Buffer.concat(chunks).toString('utf8'),
+        body: (chunks.length > 0 ? Buffer.concat(chunks) : fullBuf).toString('utf8'),
       });
     };
 
@@ -1700,6 +1752,32 @@ function httpsStreamGenerateRaw(
       reject(err);
     };
 
+    const toRejectionError = (code: number) => {
+      if (code === 3) {
+        return new GeminiWebError(
+          'Gemini Web rejected the request (status 3, invalid argument); shorten the prompt or reduce image count/size.',
+          400,
+          'REQUEST_REJECTED',
+        );
+      }
+      return new GeminiWebError(
+        `Gemini Web rejected the request (status ${code}) without an answer.`,
+        502,
+        'RETRYABLE_REJECTED',
+      );
+    };
+
+    const scanNewLines = () => {
+      while (true) {
+        const nl = fullBuf.indexOf(10, scanOffset);
+        if (nl < 0) break;
+        const lineStr = fullBuf.subarray(scanOffset, nl).toString('utf8');
+        scanOffset = nl + 1;
+        inspectFrameLine(lineStr, signals);
+        if (signals.bardErr || signals.rejectCode !== null || signals.finished) break;
+      }
+    };
+
     const req = https.request(
       {
         protocol: parsed.protocol,
@@ -1708,7 +1786,7 @@ function httpsStreamGenerateRaw(
         path: `${parsed.pathname}${parsed.search}`,
         method: 'POST',
         headers,
-        agent: KEEP_ALIVE_HTTPS_AGENT,
+        agent: parsed.protocol === 'https:' ? KEEP_ALIVE_HTTPS_AGENT : undefined,
         maxHeaderSize: MAX_HEADER_SIZE,
       },
       (res) => {
@@ -1718,9 +1796,9 @@ function httpsStreamGenerateRaw(
 
         const armWatchdog = () => {
           clearTimer();
-          const waitMs = hasAnswer ? streamIdleTimeoutMs : firstResponseTimeoutMs;
+          const waitMs = signals.sawAnswer ? streamIdleTimeoutMs : firstResponseTimeoutMs;
           idleTimer = setTimeout(() => {
-            if (hasAnswer && chunks.length > 0) {
+            if (signals.sawAnswer && chunks.length > 0) {
               finishSuccess(res);
             } else {
               finishError(
@@ -1736,13 +1814,28 @@ function httpsStreamGenerateRaw(
         res.on('data', (chunk: Buffer) => {
           if (settled) return;
           chunks.push(chunk);
-          if (statusCode === 200 && (chunk.includes(10) || chunks.length === 1)) {
-            const currentText = Buffer.concat(chunks).toString('utf8');
-            const progress = inspectStreamProgress(currentText);
-            if (progress.hasAnswer) {
-              hasAnswer = true;
+          if (statusCode === 200) {
+            fullBuf = Buffer.concat(chunks);
+            scanNewLines();
+            if (signals.bardErr) {
+              finishError(new GeminiWebError(signals.bardErr, 502, 'BARD_ERROR'), req);
+              try {
+                res.destroy();
+              } catch {
+                // ignore
+              }
+              return;
             }
-            if (progress.sawDone || progress.sawError) {
+            if (signals.rejectCode !== null) {
+              finishError(toRejectionError(signals.rejectCode), req);
+              try {
+                res.destroy();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            if (signals.finished) {
               finishSuccess(res);
               return;
             }
@@ -1751,11 +1844,22 @@ function httpsStreamGenerateRaw(
         });
 
         res.on('end', () => {
+          if (statusCode === 200 && scanOffset < fullBuf.length) {
+            inspectFrameLine(fullBuf.subarray(scanOffset).toString('utf8'), signals);
+            if (signals.bardErr) {
+              finishError(new GeminiWebError(signals.bardErr, 502, 'BARD_ERROR'), req);
+              return;
+            }
+            if (signals.rejectCode !== null) {
+              finishError(toRejectionError(signals.rejectCode), req);
+              return;
+            }
+          }
           finishSuccess();
         });
 
         res.on('error', (err) => {
-          if (hasAnswer && chunks.length > 0) {
+          if (signals.sawAnswer && chunks.length > 0) {
             finishSuccess();
           } else {
             finishError(err, req);
@@ -1764,8 +1868,15 @@ function httpsStreamGenerateRaw(
       },
     );
 
+    req.setTimeout(firstResponseTimeoutMs, () => {
+      finishError(
+        new GeminiWebError('Timed out waiting for Gemini StreamGenerate response.', 504, 'TIMEOUT'),
+        req,
+      );
+    });
+
     req.on('error', (err) => {
-      if (hasAnswer && chunks.length > 0) {
+      if (signals.sawAnswer && chunks.length > 0) {
         finishSuccess();
       } else {
         finishError(err, req);
@@ -1777,6 +1888,12 @@ function httpsStreamGenerateRaw(
   });
 }
 
+interface UploadedRefItem {
+  ref: string;
+  safeName: string;
+  mimeType: string;
+}
+
 async function executeSingleTurn(params: {
   credentials: CookieCredentialsInput;
   prompt: string;
@@ -1784,13 +1901,17 @@ async function executeSingleTurn(params: {
   requestedModel?: string;
   thinkingMode?: ThinkingMode | string | null;
   extendedThinking?: boolean;
+  temporary?: boolean;
+  fastMode?: boolean;
   forceFreshSession?: boolean;
+  uploadedFilesCache?: UploadedRefItem[];
 }): Promise<{
   text: string;
   thoughts: string;
   model: string;
   thinkingMode: ThinkingMode;
   thinkingEnabled: boolean;
+  temporary: boolean;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const { ctx, wasCached, cacheKey } = await getOrInitSession(
@@ -1803,15 +1924,37 @@ async function executeSingleTurn(params: {
   if (cachedModels && Date.now() - cachedModels.fetchedAt < RAW_MODELS_CACHE_TTL_MS) {
     models = cachedModels.models;
   } else {
-    // Warm otAQ7b in background without blocking StreamGenerate (zexadev protocol)
-    void batchExecute(ctx, 'otAQ7b', '[]')
-      .then((statusRes) => {
+    const reqKey = (params.requestedModel || '').trim().toLowerCase();
+    const fastNonBlocking =
+      Boolean(params.fastMode) ||
+      !reqKey ||
+      reqKey === 'default' ||
+      reqKey === 'auto' ||
+      reqKey === 'gemini-auto' ||
+      reqKey === 'gemini-3.5-flash-lite' ||
+      reqKey === 'flash-lite' ||
+      reqKey === 'lite';
+    if (fastNonBlocking) {
+      void batchExecute(ctx, 'otAQ7b', '[]')
+        .then((statusRes) => {
+          const parsed = parseModelsFromBatchExec(statusRes.body);
+          if (parsed.models.length > 0) {
+            rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
+          }
+        })
+        .catch(() => {});
+    } else {
+      try {
+        const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
         const parsed = parseModelsFromBatchExec(statusRes.body);
         if (parsed.models.length > 0) {
+          models = parsed.models;
           rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Fall back to static list only if otAQ7b fails transiently
+      }
+    }
   }
 
   const {
@@ -1819,9 +1962,10 @@ async function executeSingleTurn(params: {
     label: modelLabel,
     extendedThinking,
     thinkingMode: resolvedThinkingMode,
+    thinkWire,
   } = selectTargetModel(
     models,
-    params.requestedModel || 'gemini-3.6-flash',
+    params.requestedModel || 'gemini-2.5-flash',
     params.thinkingMode,
     params.extendedThinking,
   );
@@ -1836,26 +1980,25 @@ async function executeSingleTurn(params: {
 
   let reqFileData: unknown[] | null = null;
   if (params.files.length > 0) {
-    const uploadedFiles = await Promise.all(
-      params.files.map((file) => uploadImageToGemini(ctx, file)),
-    );
-    // Exact browser-captured file tuple shape from zexadev/gemini-web2api-go (gemini.go line 326):
-    // [[[ref, 1, null, mime], filename, null, null, null, null, null, null, [0]], ...]
-    reqFileData = uploadedFiles.map((u) => [
-      [u.ref, 1, null, u.mimeType],
-      u.safeName,
-      null,
-      null,
-      null,
-      null,
-      null,
-      null,
-      [0],
-    ]);
+    let uploadedFiles =
+      !params.forceFreshSession && params.uploadedFilesCache && params.uploadedFilesCache.length === params.files.length
+        ? params.uploadedFilesCache
+        : null;
+    if (!uploadedFiles) {
+      uploadedFiles = await Promise.all(
+        params.files.map((file) => uploadImageToGemini(ctx, file)),
+      );
+      if (params.uploadedFilesCache) {
+        params.uploadedFilesCache.splice(0, params.uploadedFilesCache.length, ...uploadedFiles);
+      }
+    }
+    // ntthanh2603 StreamGenerate file attachment shape: [[[file.ID], file.Name], ...]
+    reqFileData = uploadedFiles.map((u) => [[u.ref], u.safeName]);
   }
 
   let cid: string | null = null;
-  const isTemporary = isTemporaryChatEnabled();
+  const isTemporary =
+    typeof params.temporary === 'boolean' ? params.temporary : isTemporaryChatEnabled();
 
   try {
     const reqid = ctx.reqId;
@@ -1864,6 +2007,7 @@ async function executeSingleTurn(params: {
     const genUrl = new URL(
       buildGeminiUrl('/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate', ctx.authUser),
     );
+    genUrl.searchParams.set('at', ctx.accessToken);
     genUrl.searchParams.set('hl', ctx.language);
     genUrl.searchParams.set('_reqid', String(reqid));
     genUrl.searchParams.set('rt', 'c');
@@ -1872,16 +2016,14 @@ async function executeSingleTurn(params: {
 
     const uuidUpper = crypto.randomUUID().toUpperCase();
     const modelNum = selected ? selected.modelNumber : 1;
-    const thinkWire =
-      resolvedThinkingMode === 'medium' && modelNum === 8 ? 4 : extendedThinking ? 2 : 1;
 
-    // zexadev/gemini-web2api-go (gemini.go line 582): 99-slot inner request array
-    const innerReqList: unknown[] = new Array(99).fill(null);
-    innerReqList[0] = [params.prompt, 0, null, reqFileData, null, null, 0];
+    // ntthanh2603 81-slot inner request array (inner[79]=modelNumber, inner[80]=thinkingLevel)
+    const innerReqList: unknown[] = new Array(81).fill(null);
+    innerReqList[0] = reqFileData ? [params.prompt, 0, null, reqFileData, null, null, 0] : [params.prompt];
     innerReqList[1] = [ctx.language];
     innerReqList[2] = DEFAULT_METADATA;
-    innerReqList[6] = [0];
-    innerReqList[7] = 1; // STREAMING_FLAG_INDEX
+    innerReqList[6] = [1];
+    innerReqList[7] = 1;
     innerReqList[10] = 1;
     innerReqList[11] = 0;
     innerReqList[17] = [[0]];
@@ -1890,7 +2032,7 @@ async function executeSingleTurn(params: {
     innerReqList[30] = [4];
     innerReqList[41] = [1];
     if (isTemporary) {
-      innerReqList[45] = 1; // TEMPORARY_CHAT_FLAG_INDEX
+      innerReqList[45] = 1;
     }
     innerReqList[53] = 0;
     innerReqList[59] = uuidUpper;
@@ -1898,20 +2040,6 @@ async function executeSingleTurn(params: {
     innerReqList[68] = 1;
     innerReqList[79] = modelNum;
     innerReqList[80] = thinkWire;
-    innerReqList[91] = 0;
-    innerReqList[96] = thinkWire !== 1 ? 1 : 0;
-
-    // Mode 8 (4 Carbon / 4 Argon) anti-hang payload slots (zexadev gemini.go line 608)
-    if (modelNum === 8) {
-      innerReqList[6] = [1];
-      innerReqList[30] = [];
-      innerReqList[49] = 40;
-      innerReqList[68] = 2;
-      innerReqList[83] = 1;
-      innerReqList[91] = 1;
-      innerReqList[96] = 1;
-      innerReqList[98] = 1;
-    }
 
     const modelHeaders = selected
       ? buildModelHeader(selected, ctx.clientSessionId, extendedThinking, thinkWire)
@@ -1922,49 +2050,23 @@ async function executeSingleTurn(params: {
     }).toString();
 
     const reqHeaders: Record<string, string> = {
-      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
       Origin: 'https://gemini.google.com',
-      Referer: buildGeminiUrl('/app', ctx.authUser),
+      Referer: 'https://gemini.google.com/',
       'X-Same-Domain': '1',
-      'X-Goog-AuthUser': ctx.authUser || '0',
       'x-goog-ext-525005358-jspb': `["${uuidUpper}",1]`,
-      'Sec-CH-UA': '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
-      'Sec-CH-UA-Mobile': '?0',
-      'Sec-CH-UA-Platform': '"Windows"',
-      'Sec-Fetch-Site': 'same-origin',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Dest': 'empty',
       ...modelHeaders,
     };
-    const sapisidAuth = makeSapisidHash(ctx.cookies);
-    if (sapisidAuth) {
-      reqHeaders.Authorization = sapisidAuth;
-    }
 
-    let genRes: HttpResponseData;
-    try {
-      genRes = await httpsStreamGenerateRaw(genUrl.toString(), {
-        jar: ctx.cookies,
-        headers: reqHeaders,
-        body: form,
-        firstResponseTimeoutMs: 15_000,
-        streamIdleTimeoutMs: 5_000,
-      });
-    } catch (streamErr) {
-      // zexadev CHANGELOG v4.29: Free Google accounts silently hang on paid-only Mode 3 / Mode 8.
-      // Automatically fall back to Gemini 4 Hydrogen (Mode 1) on first-frame timeout.
-      if (
-        streamErr instanceof GeminiWebError &&
-        streamErr.code === 'TIMEOUT' &&
-        (modelNum === 3 || modelNum === 8)
-      ) {
-        return executeSingleTurn({
-          ...params,
-          requestedModel: 'gemini-4-hydrogen',
-        });
-      }
-      throw streamErr;
-    }
+    const firstTimeoutMs = getFirstResponseTimeoutMs(extendedThinking);
+    const streamIdleTimeoutMs = getStreamIdleTimeoutMs();
+    const genRes = await httpsStreamGenerateRaw(genUrl.toString(), {
+      jar: ctx.cookies,
+      headers: reqHeaders,
+      body: form,
+      firstResponseTimeoutMs: firstTimeoutMs,
+      streamIdleTimeoutMs,
+    });
 
     if ((genRes.statusCode === 401 || genRes.statusCode === 403) && wasCached && !params.forceFreshSession) {
       sessionCache.delete(cacheKey);
@@ -1988,10 +2090,39 @@ async function executeSingleTurn(params: {
 
     const frames = parseStreamingFrames(genRes.body);
     let finalText = '';
-    let finalThoughts = '';
+    const reasoningLabels: string[] = [];
 
     for (const part of frames) {
       if (!Array.isArray(part)) continue;
+
+      const bardInfo = extractBardError(part);
+      if (bardInfo.found) {
+        const attachNote =
+          params.files.length > 0
+            ? ` The request included ${params.files.length} uploaded image(s); an unsupported or corrupted image can also trigger this.`
+            : '';
+        throw new GeminiWebError(
+          `Google Gemini Web returned an error (BardErrorInfo code [${bardInfo.codes.join(', ')}]).${attachNote}`,
+          502,
+          'BARD_ERROR',
+        );
+      }
+
+      const rejectCode = extractRequestRejection(part);
+      if (rejectCode !== null) {
+        if (rejectCode === 3) {
+          throw new GeminiWebError(
+            'Gemini Web rejected the request (status 3, invalid argument); shorten the prompt or reduce image count/size.',
+            400,
+            'REQUEST_REJECTED',
+          );
+        }
+        throw new GeminiWebError(
+          `Gemini Web rejected the request (status ${rejectCode}) without an answer.`,
+          502,
+          'RETRYABLE_REJECTED',
+        );
+      }
 
       const part5 = part[5];
       const errCode =
@@ -2054,6 +2185,23 @@ async function executeSingleTurn(params: {
 
       if (!Array.isArray(partJson)) continue;
 
+      // ntthanh2603 thinking status label: payload[2]["7"][5][0]
+      const payload2 = partJson[2];
+      if (payload2 && typeof payload2 === 'object' && !Array.isArray(payload2)) {
+        const f7 = (payload2 as Record<string, unknown>)['7'];
+        if (Array.isArray(f7)) {
+          if (typeof f7[0] === 'string' && f7[0]) {
+            const cleanedF7 = cleanGeminiResponseText(f7[0]);
+            if (cleanedF7) finalText = cleanedF7;
+          } else if (Array.isArray(f7[5]) && typeof f7[5][0] === 'string') {
+            const lbl = f7[5][0].trim();
+            if (lbl && reasoningLabels[reasoningLabels.length - 1] !== lbl) {
+              reasoningLabels.push(lbl);
+            }
+          }
+        }
+      }
+
       const mData = partJson[1];
       if (Array.isArray(mData) && typeof mData[0] === 'string' && mData[0]) {
         cid = mData[0];
@@ -2087,10 +2235,20 @@ async function executeSingleTurn(params: {
         typeof firstCandidate[37][0][0] === 'string'
       ) {
         const cleanedThoughts = cleanGeminiResponseText(firstCandidate[37][0][0]);
-        if (cleanedThoughts) {
-          finalThoughts = cleanedThoughts;
+        if (cleanedThoughts && reasoningLabels[reasoningLabels.length - 1] !== cleanedThoughts) {
+          reasoningLabels.push(cleanedThoughts);
         }
       }
+    }
+
+    const finalThoughts = reasoningLabels.join('\n');
+
+    if (isCannedErrorReply(finalText)) {
+      throw new GeminiWebError(
+        `Gemini returned a canned error reply: "${finalText}"`,
+        502,
+        'RETRYABLE_ERROR_REPLY',
+      );
     }
 
     if (!finalText) {
@@ -2118,11 +2276,12 @@ async function executeSingleTurn(params: {
       model: modelLabel,
       thinkingMode: resolvedThinkingMode,
       thinkingEnabled: extendedThinking,
+      temporary: isTemporary,
       rotatedCookies: getRotatedCredentials(ctx, params.credentials),
     };
   } finally {
     // When Temporary Chat (inner[45] = 1) is enabled, Gemini Web never saves the turn to history,
-    // so GzXR5e is only needed when GEMINI_TEMPORARY=false.
+    // so GzXR5e is only needed when temporary=false.
     if (cid && !isTemporary) {
       void batchExecute(ctx, 'GzXR5e', JSON.stringify([cid])).catch(() => {});
     }
@@ -2136,6 +2295,8 @@ export async function generateWithGeminiCookies(params: {
   requestedModel?: string;
   thinkingMode?: ThinkingMode | string | null;
   extendedThinking?: boolean;
+  temporary?: boolean;
+  fastMode?: boolean;
   jsonMode?: boolean;
   jsonSchema?: unknown;
   maxRetries?: number;
@@ -2145,6 +2306,7 @@ export async function generateWithGeminiCookies(params: {
   model: string;
   thinkingMode: ThinkingMode;
   thinkingEnabled: boolean;
+  temporary: boolean;
   rotatedCookies?: { psid: string; psidts: string; cookieHeader: string };
 }> {
   const maxRetries = Math.max(1, Math.min(params.maxRetries ?? 3, 5));
@@ -2162,6 +2324,10 @@ export async function generateWithGeminiCookies(params: {
 
   let lastError: unknown = null;
   let result: Awaited<ReturnType<typeof executeSingleTurn>> | null = null;
+  const uploadedFilesCache: UploadedRefItem[] = [];
+  const baseTemporary =
+    typeof params.temporary === 'boolean' ? params.temporary : isTemporaryChatEnabled();
+  let currentTemporary = baseTemporary;
 
   for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
     try {
@@ -2172,18 +2338,31 @@ export async function generateWithGeminiCookies(params: {
         requestedModel: params.requestedModel,
         thinkingMode: params.thinkingMode,
         extendedThinking: params.extendedThinking,
+        temporary: currentTemporary,
+        fastMode: params.fastMode,
+        uploadedFilesCache,
       });
       break;
     } catch (err) {
       lastError = err;
       const isRetryable =
         err instanceof GeminiWebError
-          ? err.code === 'RETRYABLE_1013' || err.code === 'EMPTY_RESPONSE' || err.statusCode >= 500
+          ? err.code === 'TIMEOUT' ||
+            err.code === 'RETRYABLE_1013' ||
+            err.code === 'RETRYABLE_REJECTED' ||
+            err.code === 'RETRYABLE_ERROR_REPLY' ||
+            err.code === 'EMPTY_RESPONSE' ||
+            err.statusCode >= 500
           : true;
       if (!isRetryable || attempt >= maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 400 * attempt));
+      // If a Temporary Chat turn with uploaded images stalled or returned empty,
+      // fall back on retry to standard mode + automatic GzXR5e chat deletion.
+      if (params.files.length > 0 && currentTemporary) {
+        currentTemporary = false;
+      }
+      await new Promise((r) => setTimeout(r, 350 * attempt));
     }
   }
 
@@ -2212,6 +2391,9 @@ export async function generateWithGeminiCookies(params: {
         requestedModel: params.requestedModel,
         thinkingMode: params.thinkingMode,
         extendedThinking: params.extendedThinking,
+        temporary: result.temporary,
+        fastMode: params.fastMode,
+        uploadedFilesCache,
       });
       const repairedJson = extractValidJsonString(repaired.text);
       if (repairedJson) {

@@ -50,13 +50,12 @@ Rules:
 
 interface StagedImage {
   id: string;
-  blob: Blob;
-  webpBlob: Blob;
+  file: File;
   previewUrl: string;
   name: string;
-  compressedBytes: number;
-  webpBytes: number;
-  base64: string;
+  mimeType: string;
+  bytes: number;
+  base64?: string;
 }
 
 interface HttpResponseState {
@@ -86,10 +85,28 @@ interface HistoryEntry {
   rawBody: string;
 }
 
-const MAX_DIMENSION = 1600;
-const JPEG_QUALITY = 0.8;
-const MAX_TOTAL_BYTES = 4_500_000;
+const DEFAULT_MAX_TOTAL_BYTES = 20_000_000;
+const DEFAULT_MAX_SINGLE_FILE_BYTES = 20_000_000;
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function formatByteCount(bytes: number): string {
+  if (bytes >= 1_000_000) {
+    const mb = bytes / 1_000_000;
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function resolveImageMimeType(file: File): string {
+  const raw = (file.type || '').toLowerCase();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_MIME_TYPES.has(raw)) return raw;
+  const lowerName = (file.name || '').toLowerCase();
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  return raw;
+}
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -104,69 +121,31 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-async function compressForUpload(file: File): Promise<StagedImage> {
-  if (!ALLOWED_MIME_TYPES.has(file.type)) {
-    throw new Error(`Unsupported file type (${file.type || 'unknown'}). Use JPEG, PNG, or WEBP.`);
+async function stageOriginalFile(
+  file: File,
+  maxSingleFileBytes: number,
+  includeBase64: boolean,
+): Promise<StagedImage> {
+  const mimeType = resolveImageMimeType(file);
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
+    throw new Error(`Unsupported file type (${mimeType || 'unknown'}). Use JPEG, PNG, or WEBP.`);
   }
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error(`Unable to decode "${file.name}".`));
-      el.src = objectUrl;
-    });
-
-    let width = img.naturalWidth || img.width;
-    let height = img.naturalHeight || img.height;
-    if (width > MAX_DIMENSION || height > MAX_DIMENSION) {
-      if (width >= height) {
-        height = Math.round((height * MAX_DIMENSION) / width);
-        width = MAX_DIMENSION;
-      } else {
-        width = Math.round((width * MAX_DIMENSION) / height);
-        height = MAX_DIMENSION;
-      }
-    }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('Canvas 2D context unavailable.');
-    ctx.drawImage(img, 0, 0, width, height);
-
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (res) => (res ? resolve(res) : reject(new Error('Image compression failed.'))),
-        'image/jpeg',
-        JPEG_QUALITY,
-      );
-    });
-
-    const webpCandidate = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((res) => resolve(res), 'image/webp', JPEG_QUALITY);
-    });
-    const webpBlob =
-      webpCandidate && webpCandidate.size > 0 && webpCandidate.size <= blob.size
-        ? webpCandidate
-        : blob;
-
-    const base64 = await blobToBase64(blob);
-
-    return {
-      id: crypto.randomUUID(),
-      blob,
-      webpBlob,
-      previewUrl: URL.createObjectURL(webpBlob),
-      name: file.name || 'image.webp',
-      compressedBytes: blob.size,
-      webpBytes: webpBlob.size,
-      base64,
-    };
-  } finally {
-    URL.revokeObjectURL(objectUrl);
+  if (file.size > maxSingleFileBytes) {
+    throw new Error(
+      `"${file.name || 'image'}" (${formatByteCount(file.size)}) exceeds the ${formatByteCount(maxSingleFileBytes)} single-file limit.`,
+    );
   }
+  const base64 = includeBase64 ? await blobToBase64(file) : undefined;
+  const fallbackExt = mimeType === 'image/png' ? 'png' : mimeType === 'image/webp' ? 'webp' : 'jpg';
+  return {
+    id: crypto.randomUUID(),
+    file,
+    previewUrl: URL.createObjectURL(file),
+    name: file.name || `image.${fallbackExt}`,
+    mimeType,
+    bytes: file.size,
+    base64,
+  };
 }
 
 interface JsonComposerSpec {
@@ -220,7 +199,7 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
           { type: 'text', text: userPrompt },
           ...images.map((img) => ({
             type: 'image_url',
-            image_url: { url: `data:image/jpeg;base64,${img.base64}` },
+            image_url: { url: `data:${img.mimeType};base64,${img.base64 || ''}` },
           })),
         ],
       });
@@ -272,8 +251,8 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
               type: 'image',
               source: {
                 type: 'base64',
-                media_type: 'image/jpeg',
-                data: img.base64,
+                media_type: img.mimeType,
+                data: img.base64 || '',
               },
             })),
             { type: 'text', text: userPrompt },
@@ -301,8 +280,8 @@ function buildProtocolJsonString(preset: PresetKey, spec: JsonComposerSpec): str
           { text: userPrompt },
           ...images.map((img) => ({
             inlineData: {
-              mimeType: 'image/jpeg',
-              data: img.base64,
+              mimeType: img.mimeType,
+              data: img.base64 || '',
             },
           })),
         ],
@@ -614,23 +593,28 @@ export function PlaygroundView({
   apiKeyInput,
   onApiKeyChange,
 }: PlaygroundViewProps) {
-  const [preset, setPreset] = useState<PresetKey>('multipart');
+  const [preset, setPreset] = useState<PresetKey>('fast-binary');
   const [method, setMethod] = useState<'GET' | 'POST'>('POST');
-  const [path, setPath] = useState('/api/generate');
+  const [path, setPath] = useState('/api/generate/fast');
   const [bodyMode, setBodyMode] = useState<'multipart' | 'json' | 'none'>('multipart');
   const [headers, setHeaders] = useState<HeaderRow[]>(() =>
-    buildPresetConfig('multipart', models[0]?.id || 'gemini-2.5-flash', 'auto', '').headers,
+    buildPresetConfig('fast-binary', 'gemini-auto', 'off', '').headers,
   );
 
-  // Gateway (/api/generate) fields — defaults to Base64 JSON (application/json), with optional Multipart toggle
-  const [generateWireMode, setGenerateWireMode] = useState<'base64-json' | 'multipart-form'>('base64-json');
+  // Gateway fast-binary defaults to direct WebP multipart stream (zero Base64 overhead) with optional Base64 JSON toggle
+  const [generateWireMode, setGenerateWireMode] = useState<'base64-json' | 'multipart-form'>('multipart-form');
   const [base64Format, setBase64Format] = useState<'data-uri' | 'raw'>('data-uri');
-  const [selectedModel, setSelectedModel] = useState(() => models[0]?.id || 'gemini-2.5-flash');
-  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
+  const [selectedModel, setSelectedModel] = useState(
+    () => models.find((m) => m.id === 'gemini-auto')?.id || models[0]?.id || 'gemini-auto',
+  );
+  const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('off');
   const [jsonMode, setJsonMode] = useState(false);
+  const [temporaryChat, setTemporaryChat] = useState(true);
   const [prompt, setPrompt] = useState(DEFAULT_EXTRACTION_PROMPT);
   const [images, setImages] = useState<StagedImage[]>([]);
   const [isDragging, setIsDragging] = useState(false);
+  const [maxUploadBytes, setMaxUploadBytes] = useState(DEFAULT_MAX_TOTAL_BYTES);
+  const [maxSingleFileBytes, setMaxSingleFileBytes] = useState(DEFAULT_MAX_SINGLE_FILE_BYTES);
 
   // JSON Body & Synchronized Visual Composer fields
   const [rawBody, setRawBody] = useState('');
@@ -659,19 +643,39 @@ export function PlaygroundView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonImageInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Fetch active server upload limits (20 MB on Railway/Node vs 4.5 MB on Vercel)
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { maxUploadBytes?: number; maxSingleFileBytes?: number } | null) => {
+        if (!active || !data) return;
+        if (typeof data.maxUploadBytes === 'number' && data.maxUploadBytes > 0) {
+          setMaxUploadBytes(data.maxUploadBytes);
+        }
+        if (typeof data.maxSingleFileBytes === 'number' && data.maxSingleFileBytes > 0) {
+          setMaxSingleFileBytes(data.maxSingleFileBytes);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Keep selectedModel synced if current selection is not in models list
   useEffect(() => {
     if (models.length > 0 && !models.some((m) => m.id === selectedModel)) {
-      setSelectedModel(models[0].id);
+      setSelectedModel(models.find((m) => m.id === 'gemini-auto')?.id || models[0].id);
     }
   }, [models, selectedModel]);
 
   const applyPreset = useCallback(
     (nextPreset: PresetKey, modelOverride?: string, thinkingOverride?: ThinkingMode) => {
-      const fallbackId = models[0]?.id || 'gemini-2.5-flash';
+      const fallbackId = models.find((m) => m.id === 'gemini-auto')?.id || models[0]?.id || 'gemini-auto';
       const targetModel =
         modelOverride ||
-        (nextPreset === 'fast-binary' ? 'gemini-2.5-flash' : selectedModel || fallbackId);
+        (nextPreset === 'fast-binary' ? 'gemini-auto' : selectedModel || fallbackId);
       const targetThinking: ThinkingMode =
         thinkingOverride || (nextPreset === 'fast-binary' ? 'off' : thinkingMode);
       const defaults = getDefaultPromptsForPreset(nextPreset);
@@ -689,9 +693,9 @@ export function PlaygroundView({
       setClientError('');
       if (nextPreset === 'fast-binary') {
         setGenerateWireMode('multipart-form');
-        setSelectedModel(modelOverride || 'gemini-2.5-flash');
+        setSelectedModel(modelOverride || 'gemini-auto');
         setThinkingMode('off');
-        setJsonMode(true);
+        setJsonMode(false);
       } else if (nextPreset === 'multipart') {
         setGenerateWireMode('base64-json');
         if (modelOverride) setSelectedModel(modelOverride);
@@ -886,12 +890,67 @@ export function PlaygroundView({
     return () => window.removeEventListener('paste', handlePaste);
   });
 
+  const needsBase64 =
+    bodyMode === 'json' || (bodyMode === 'multipart' && generateWireMode === 'base64-json');
+
+  const ensureBase64ForImages = useCallback(async (list: StagedImage[]): Promise<StagedImage[]> => {
+    if (!list.some((img) => !img.base64)) return list;
+    const hydrated = await Promise.all(
+      list.map(async (img) =>
+        img.base64 ? img : { ...img, base64: await blobToBase64(img.file) },
+      ),
+    );
+    setImages((prev) =>
+      prev.map((item) => {
+        const match = hydrated.find((h) => h.id === item.id);
+        return match?.base64 ? { ...item, base64: match.base64 } : item;
+      }),
+    );
+    return hydrated;
+  }, []);
+
+  // Lazily compute Base64 only when user switches into Base64 JSON or JSON protocol modes
+  useEffect(() => {
+    if (!needsBase64 || !images.some((img) => !img.base64)) return;
+    let cancelled = false;
+    void ensureBase64ForImages(images).then((hydrated) => {
+      if (cancelled) return;
+      if (bodyMode === 'json') {
+        const nextJson = buildProtocolJsonString(preset, {
+          model: selectedModel,
+          thinkingMode,
+          systemPrompt: jsonSystemPrompt,
+          userPrompt: jsonUserPrompt,
+          jsonOutput: jsonOutputMode,
+          stream: streamSse,
+          images: hydrated,
+        });
+        if (nextJson) setRawBody(nextJson);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    needsBase64,
+    images,
+    bodyMode,
+    preset,
+    selectedModel,
+    thinkingMode,
+    jsonSystemPrompt,
+    jsonUserPrompt,
+    jsonOutputMode,
+    streamSse,
+    ensureBase64ForImages,
+  ]);
+
   async function addFiles(fileList: FileList | File[]) {
     setClientError('');
     const nextBatch: StagedImage[] = [];
     for (const file of Array.from(fileList)) {
       try {
-        nextBatch.push(await compressForUpload(file));
+        nextBatch.push(await stageOriginalFile(file, maxSingleFileBytes, needsBase64));
       } catch (err) {
         setClientError((err as Error).message || 'Failed to read image.');
       }
@@ -938,28 +997,37 @@ export function PlaygroundView({
     }
   }
 
-  const totalBytes = images.reduce(
-    (sum, img) => sum + (generateWireMode === 'multipart-form' ? img.webpBytes : img.compressedBytes),
+  const totalBytes = images.reduce((sum, img) => sum + img.bytes, 0);
+  const estimatedBase64Bytes = images.reduce(
+    (sum, img) => sum + (img.base64 ? img.base64.length : Math.ceil((img.bytes * 4) / 3)),
     0,
   );
-  const totalWebpBytes = images.reduce((sum, img) => sum + img.webpBytes, 0);
-  const totalBase64Chars = images.reduce((sum, img) => sum + img.base64.length, 0);
 
-  const generateJsonPayload = useMemo(() => {
-    const payload: Record<string, unknown> = {
-      prompt: prompt.trim(),
-      model: selectedModel,
-      thinking_mode: thinkingMode,
-      thinking: thinkingMode !== 'off' && thinkingMode !== 'auto',
-      json_mode: jsonMode,
-    };
-    if (images.length > 0) {
-      payload.images = images.map((img) =>
-        base64Format === 'data-uri' ? `data:image/jpeg;base64,${img.base64}` : img.base64,
-      );
-    }
-    return JSON.stringify(payload, null, 2);
-  }, [prompt, selectedModel, thinkingMode, jsonMode, images, base64Format]);
+  const buildGenerateJsonPayload = useCallback(
+    (imgList: StagedImage[]) => {
+      const payload: Record<string, unknown> = {
+        prompt: prompt.trim(),
+        model: selectedModel,
+        thinking_mode: thinkingMode,
+        thinking: thinkingMode !== 'off' && thinkingMode !== 'auto',
+        json_mode: jsonMode,
+        temporary: temporaryChat,
+      };
+      if (imgList.length > 0) {
+        payload.images = imgList.map((img) => {
+          const b64 = img.base64 || '';
+          return base64Format === 'data-uri' ? `data:${img.mimeType};base64,${b64}` : b64;
+        });
+      }
+      return JSON.stringify(payload, null, 2);
+    },
+    [prompt, selectedModel, thinkingMode, jsonMode, temporaryChat, base64Format],
+  );
+
+  const generateJsonPayload = useMemo(
+    () => buildGenerateJsonPayload(images),
+    [buildGenerateJsonPayload, images],
+  );
 
   async function handleSendRequest() {
     if (running) return;
@@ -970,8 +1038,8 @@ export function PlaygroundView({
         setClientError('Prompt cannot be empty.');
         return;
       }
-      if (totalBytes > MAX_TOTAL_BYTES) {
-        setClientError('Total image payload exceeds 4.5 MB limit.');
+      if (totalBytes > maxUploadBytes) {
+        setClientError(`Total image payload exceeds ${formatByteCount(maxUploadBytes)} limit.`);
         return;
       }
     }
@@ -1012,8 +1080,9 @@ export function PlaygroundView({
     if (method !== 'GET') {
       if (bodyMode === 'multipart') {
         if (generateWireMode === 'base64-json') {
+          const readyImages = await ensureBase64ForImages(images);
           requestHeaders['Content-Type'] = 'application/json';
-          fetchBody = generateJsonPayload;
+          fetchBody = buildGenerateJsonPayload(readyImages);
         } else {
           const form = new FormData();
           form.append('prompt', prompt.trim());
@@ -1021,14 +1090,28 @@ export function PlaygroundView({
           form.append('thinking_mode', thinkingMode);
           form.append('thinking', thinkingMode !== 'off' && thinkingMode !== 'auto' ? 'true' : 'false');
           form.append('json_mode', jsonMode ? 'true' : 'false');
-          images.forEach((img, idx) => {
-            const isWebp = img.webpBlob.type === 'image/webp';
-            form.append('files', img.webpBlob, `image_${idx + 1}.${isWebp ? 'webp' : 'jpg'}`);
+          form.append('temporary', temporaryChat ? 'true' : 'false');
+          images.forEach((img) => {
+            form.append('files', img.file, img.name);
           });
           fetchBody = form;
         }
       } else if (bodyMode === 'json') {
-        fetchBody = rawBody;
+        if (images.some((img) => !img.base64)) {
+          const readyImages = await ensureBase64ForImages(images);
+          fetchBody =
+            buildProtocolJsonString(preset, {
+              model: selectedModel,
+              thinkingMode,
+              systemPrompt: jsonSystemPrompt,
+              userPrompt: jsonUserPrompt,
+              jsonOutput: jsonOutputMode,
+              stream: streamSse,
+              images: readyImages,
+            }) || rawBody;
+        } else {
+          fetchBody = rawBody;
+        }
       }
     }
 
@@ -1185,6 +1268,7 @@ export function PlaygroundView({
           `  -F "model=${selectedModel}"`,
           `  -F "thinking_mode=${thinkingMode}"`,
           `  -F "json_mode=${jsonMode}"`,
+          `  -F "temporary=${temporaryChat}"`,
           `  -F "prompt=${prompt.slice(0, 120).replace(/"/g, '\\"')}${prompt.length > 120 ? '...' : ''}"`,
         ];
         if (images.length > 0) lines.push(`  -F "files=@photo.jpg"`);
@@ -1215,9 +1299,9 @@ export function PlaygroundView({
             base64Format === 'data-uri'
               ? `f"data:image/jpeg;base64,{base64.b64encode(open('image.jpg', 'rb').read()).decode('utf-8')}"`
               : `base64.b64encode(open("image.jpg", "rb").read()).decode("utf-8")`;
-          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+          return `import base64\nimport requests\n\nimage_b64 = ${b64Expr}\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": ${jsonMode ? 'True' : 'False'},\n        "temporary": ${temporaryChat ? 'True' : 'False'},\n        "prompt": ${JSON.stringify(prompt)},\n        "images": [image_b64],\n    },\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
         }
-        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": "${jsonMode}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
+        return `import requests\n\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    data={\n        "model": "${selectedModel}",\n        "thinking_mode": "${thinkingMode}",\n        "json_mode": "${jsonMode}",\n        "temporary": "${temporaryChat ? 'true' : 'false'}",\n        "prompt": ${JSON.stringify(prompt)},\n    },\n    files=[("files", ("image.jpg", open("image.jpg", "rb"), "image/jpeg"))],\n    timeout=90,\n)\nresp.raise_for_status()\nprint(resp.json())`;
       }
       return `import requests\n\npayload = ${maskBase64InJsonPreview(rawBody || '{}')}\nresp = requests.post(\n    "${targetUrl}",\n    headers=${JSON.stringify(hdrObj, null, 4)},\n    json=payload,\n    timeout=90,\n)\nprint(resp.status_code)\nprint(resp.text)`;
     }
@@ -1243,11 +1327,11 @@ export function PlaygroundView({
           hdrObj,
           null,
           2,
-        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking_mode: "${thinkingMode}",\n    json_mode: ${jsonMode},\n    prompt: ${JSON.stringify(
+        )},\n  body: JSON.stringify({\n    model: "${selectedModel}",\n    thinking_mode: "${thinkingMode}",\n    json_mode: ${jsonMode},\n    temporary: ${temporaryChat},\n    prompt: ${JSON.stringify(
           prompt,
         )},\n    images: [base64Image],\n  }),\n});\nconsole.log(await res.json());`;
       }
-      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking_mode", "${thinkingMode}");\nform.append("json_mode", "${jsonMode}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
+      return `const form = new FormData();\nform.append("model", "${selectedModel}");\nform.append("thinking_mode", "${thinkingMode}");\nform.append("json_mode", "${jsonMode}");\nform.append("temporary", "${temporaryChat}");\nform.append("prompt", ${JSON.stringify(prompt)});\n\nconst res = await fetch("${targetUrl}", {\n  method: "POST",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: form,\n});\nconsole.log(await res.json());`;
     }
     return `const res = await fetch("${targetUrl}", {\n  method: "${method}",\n  headers: ${JSON.stringify(hdrObj, null, 2)},\n  body: JSON.stringify(${maskBase64InJsonPreview(rawBody || '{}')}),\n});\nconsole.log(res.status, await res.text());`;
   }, [
@@ -1260,6 +1344,7 @@ export function PlaygroundView({
     selectedModel,
     thinkingMode,
     jsonMode,
+    temporaryChat,
     prompt,
     images.length,
     generateWireMode,
@@ -1426,8 +1511,9 @@ export function PlaygroundView({
                           setGenerateWireMode('multipart-form');
                           setPath('/api/generate/fast');
                           setPreset('fast-binary');
-                          setSelectedModel('gemini-2.5-flash');
+                          setSelectedModel('gemini-auto');
                           setThinkingMode('off');
+                          setJsonMode(false);
                         }}
                         className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
                           generateWireMode === 'multipart-form'
@@ -1435,7 +1521,7 @@ export function PlaygroundView({
                             : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
                         }`}
                       >
-                        Fast Binary WebP (Fastest)
+                        Fast Binary (Original)
                       </button>
                       <button
                         type="button"
@@ -1481,7 +1567,7 @@ export function PlaygroundView({
                       </div>
                     ) : (
                       <span className="font-mono text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                        Zero Base64 overhead · Direct WebP stream
+                        Zero Base64 · Original unmodified bytes
                       </span>
                     )}
                   </div>
@@ -1550,15 +1636,26 @@ export function PlaygroundView({
                         </button>
                       ))}
                     </div>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5">
-                      <input
-                        type="checkbox"
-                        checked={jsonMode}
-                        onChange={(e) => setJsonMode(e.target.checked)}
-                        className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
-                      />
-                      <span>Strict JSON Mode (Auto-Repair)</span>
-                    </label>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={temporaryChat}
+                          onChange={(e) => setTemporaryChat(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
+                        />
+                        <span>Temporary Chat</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={jsonMode}
+                          onChange={(e) => setJsonMode(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 dark:border-slate-600"
+                        />
+                        <span>Strict JSON Mode (Auto-Repair)</span>
+                      </label>
+                    </div>
                   </div>
                 </div>
 
@@ -1598,7 +1695,7 @@ export function PlaygroundView({
                     </span>
                     <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                       {images.length} {images.length === 1 ? 'image' : 'images'} ·{' '}
-                      {Math.round(totalBytes / 1024)} KB / 4,500 KB
+                      {formatByteCount(totalBytes)} / {formatByteCount(maxUploadBytes)}
                     </span>
                   </div>
 
@@ -1636,7 +1733,11 @@ export function PlaygroundView({
                       }}
                     />
                     <Upload className="h-4 w-4 shrink-0" />
-                    <span>Drop images, browse, or press Ctrl+V to encode as Base64</span>
+                    <span>
+                      {generateWireMode === 'base64-json'
+                        ? 'Drop original images, browse, or press Ctrl+V to encode as Base64'
+                        : 'Drop original images, browse, or press Ctrl+V (zero blur, no Base64)'}
+                    </span>
                   </div>
 
                   {images.length > 0 && (
@@ -1664,7 +1765,7 @@ export function PlaygroundView({
                           </div>
                           <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
                             <span>#{idx + 1}</span>
-                            <span className="tabular-nums">{Math.round(img.compressedBytes / 1024)} KB</span>
+                            <span className="tabular-nums">{formatByteCount(img.bytes)}</span>
                           </div>
                         </div>
                       ))}
@@ -1703,22 +1804,22 @@ export function PlaygroundView({
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                       <span className="font-semibold">
-                        POST /api/generate/fast · Direct Binary Stream
+                        POST /api/generate/fast · Original Binary Stream
                       </span>
-                      {images.length > 0 && totalBase64Chars > 0 && (
+                      {images.length > 0 && estimatedBase64Bytes > 0 && (
                         <span className="tabular-nums">
-                          WebP Binary: {Math.round(totalWebpBytes / 1024)} KB vs Base64 JSON:{' '}
-                          {Math.round(totalBase64Chars / 1024)} KB (
+                          Original Binary: {formatByteCount(totalBytes)} vs Base64 JSON: ~
+                          {formatByteCount(estimatedBase64Bytes)} (
                           {Math.max(
                             1,
-                            Math.round((1 - totalWebpBytes / totalBase64Chars) * 100),
+                            Math.round((1 - totalBytes / estimatedBase64Bytes) * 100),
                           )}
                           % smaller)
                         </span>
                       )}
                     </div>
                     <p className="mt-1 text-[11px] text-emerald-900/90 dark:text-emerald-300/90">
-                      Streams compressed WebP binary bytes directly via <code className="font-mono">multipart/form-data</code> (or raw <code className="font-mono">Content-Type: image/webp</code> body) using <code className="font-mono">gemini-flash</code> with thinking disabled for the lowest possible latency.
+                      Streams your original unmodified JPEG, PNG, or WebP bytes directly via <code className="font-mono">multipart/form-data</code> (or raw <code className="font-mono">image/*</code> body) with zero canvas resizing or Base64 overhead.
                     </p>
                   </div>
                 )}
@@ -1980,7 +2081,7 @@ export function PlaygroundView({
                               <div className="flex items-center justify-between px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
                                 <span>#{idx + 1}</span>
                                 <span className="tabular-nums">
-                                  {Math.round(img.compressedBytes / 1024)} KB
+                                  {Math.round(img.bytes / 1024)} KB
                                 </span>
                               </div>
                             </div>

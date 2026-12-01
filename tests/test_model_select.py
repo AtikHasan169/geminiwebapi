@@ -2,20 +2,30 @@
 """Tests for model selection in api/gemini_service.py.
 
 Regression tests for the 2026-12-01 bug: every model the user picked
-answered back as gemini-3.6-flash. Two causes, both pinned here:
+answered back as gemini-3.6-flash, and (after the remote history reset)
+as gemini-auto. Two causes, both pinned here:
 
-1. Alias shadowing — the primary catalog entries listed the old model
-   names as aliases (e.g. "gemini-2.5-flash" on the 3.6-flash entry),
+1. Live-only pool — _merge_candidate_pool returned ONLY the live
+   otAQ7b models when discovery succeeded, so canonical names
+   (gemini-3.0-flash, gemini-3.5-flash-lite, ...) matched nothing and
+   silently fell back to candidates[0] (gemini-auto). The pool must be
+   static-first, live models appended only when id+name are unseen.
+2. Alias shadowing — the primary catalog entries listed the old model
+   names as aliases (e.g. "gemini-3.0-flash" on the hydrogen entry),
    and _select_target_model takes the FIRST match, so the compat
    entries carrying those names were unreachable. Old names must live
    ONLY on their compat entries.
-2. Unresolvable live IDs — /api/models offers the live-discovered
+3. Unresolvable live IDs — /api/models offers the live-discovered
    friendly IDs (gemini-everyday-help, gemini-deeper-analysis-neon,
    gemini-code-and-complex-work-carbon), but generation resolves
    models with a cold-cache fast_nonblocking discovery (returns []),
-   so those IDs matched nothing and silently fell back to the first
-   catalog entry. They are pinned as compat entries with their real
-   upstream hexes (verified against live /api/models 2026-12-01).
+   so those IDs matched nothing and silently fell back. They are
+   pinned as compat entries with their real upstream hexes (verified
+   against live /api/models 2026-12-01).
+
+Note: the remote catalog has a gemini-auto entry and the default
+branch prefers it, so ""/"auto"/"gemini-auto"/"default" resolve to
+"gemini-auto" (not gemini-3.6-flash as in the pre-reset tree).
 
 Run offline:  python3 tests/test_model_select.py
 """
@@ -31,7 +41,7 @@ from api.gemini_service import _select_target_model  # noqa: E402
 
 
 def select(model, live_models=None):
-    selected, label, _thinking, _mode = _select_target_model(
+    selected, label, _thinking, _mode, _wire = _select_target_model(
         live_models or [], model
     )
     return selected, label
@@ -55,7 +65,7 @@ class ModelSelectTest(unittest.TestCase):
             )
 
     def test_old_names_keep_their_own_label(self):
-        # The reported bug: these all answered as gemini-3.6-flash.
+        # The reported bug: these all answered as gemini-auto / gemini-3.6-flash.
         self.assertResolves("gemini-2.5-flash", "gemini-2.5-flash", 1, "fbb127bbb056c959")
         self.assertResolves("2.5-flash", "gemini-2.5-flash", 1, "fbb127bbb056c959")
         self.assertResolves("gemini-3.0-flash", "gemini-3.0-flash", 1, "56fdd199312815e2")
@@ -99,9 +109,9 @@ class ModelSelectTest(unittest.TestCase):
             "95a4c0abcba24364",
         )
 
-    def test_default_and_auto_still_mean_first_entry(self):
+    def test_default_and_auto_mean_gemini_auto(self):
         for req in ("", "auto", "gemini-auto", "default"):
-            self.assertResolves(req, "gemini-3.6-flash", 1)
+            self.assertResolves(req, "gemini-auto", 1, "fbb127bbb056c959")
 
     def test_static_compat_entry_wins_over_live_duplicate(self):
         live = [

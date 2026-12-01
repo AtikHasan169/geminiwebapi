@@ -16,6 +16,7 @@
           "api/**",
           "requirements.txt",
           "vercel.json",
+          "railway.json",
           "Dockerfile",
           "README.md"
         ]

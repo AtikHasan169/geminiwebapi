@@ -60,7 +60,6 @@ try:
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
-        run_stateless_generate_stream,
     )
 except ImportError:
     from auth import (  # type: ignore[no-redef]
@@ -93,7 +92,6 @@ except ImportError:
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
-        run_stateless_generate_stream,
     )
 
 try:
@@ -108,8 +106,18 @@ logger = logging.getLogger("gemini_gateway")
 
 ALLOWED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MIME_TO_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
-MAX_TOTAL_UPLOAD_BYTES = 4_500_000
-MAX_SINGLE_FILE_BYTES = 4_000_000
+IS_VERCEL = bool(os.getenv("VERCEL"))
+MAX_TOTAL_UPLOAD_BYTES = 4_500_000 if IS_VERCEL else 20_000_000
+MAX_SINGLE_FILE_BYTES = 4_000_000 if IS_VERCEL else 20_000_000
+
+
+def _format_mb_limit(byte_limit: int) -> str:
+    mb = byte_limit / 1_000_000
+    return f"{int(mb)} MB" if mb.is_integer() else f"{mb:.1f} MB"
+
+
+MAX_TOTAL_LIMIT_LABEL = _format_mb_limit(MAX_TOTAL_UPLOAD_BYTES)
+MAX_SINGLE_FILE_LIMIT_LABEL = _format_mb_limit(MAX_SINGLE_FILE_BYTES)
 DATA_URL_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 
 app = FastAPI(title="Gemini Gateway API", version="2.0.0")
@@ -213,7 +221,7 @@ def _decode_base64_bytes(b64_str: str, index: int) -> bytes:
     if len(raw) > MAX_SINGLE_FILE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"Image #{index} exceeds 4 MB limit.",
+            detail=f"Image #{index} exceeds {MAX_SINGLE_FILE_LIMIT_LABEL} limit.",
         )
     return raw
 
@@ -248,7 +256,7 @@ def _stage_image_url(url_str: str, index: int, temp_dir: Path) -> Path:
             if len(raw) > MAX_SINGLE_FILE_BYTES:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"Remote image #{index} exceeds 4 MB limit.",
+                    detail=f"Remote image #{index} exceeds {MAX_SINGLE_FILE_LIMIT_LABEL} limit.",
                 )
             target = temp_dir / f"openai_img_{index}{MIME_TO_EXT[ctype]}"
             target.write_bytes(raw)
@@ -304,7 +312,11 @@ def _stage_flexible_image_item(item: Any, index: int, temp_dir: Path) -> Path:
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "maxUploadBytes": MAX_TOTAL_UPLOAD_BYTES,
+        "maxSingleFileBytes": MAX_SINGLE_FILE_BYTES,
+    }
 
 
 @app.get("/api/auth/status")
@@ -517,8 +529,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
     temp_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
     total_bytes = 0
-    default_model = "gemini-3.5-flash-lite" if fast_mode else "gemini-3.6-flash"
-    streaming = False
+    default_model = "gemini-auto" if fast_mode else "gemini-3.6-flash"
 
     try:
         if content_type_hdr.startswith("image/") or "application/octet-stream" in content_type_hdr:
@@ -531,7 +542,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail="Image payload exceeds 4 MB limit.",
+                    detail=f"Image payload exceeds {MAX_SINGLE_FILE_LIMIT_LABEL} limit.",
                 )
             mime = _detect_mime_from_bytes(raw_bytes, content_type_hdr)
             if mime not in ALLOWED_MIME_TYPES:
@@ -568,9 +579,10 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 use_thinking,
             )
             raw_json_mode = request.query_params.get("json_mode") or request.headers.get("x-json-mode")
-            use_json = _as_bool(raw_json_mode) if raw_json_mode is not None else fast_mode
+            use_json = _as_bool(raw_json_mode) if raw_json_mode is not None else False
+            raw_temporary = request.query_params.get("temporary") or request.headers.get("x-temporary")
+            resolved_temporary = _as_bool(raw_temporary) if raw_temporary is not None else None
             json_schema = None
-            use_stream = _as_bool(request.query_params.get("stream") or request.headers.get("x-stream"))
         elif "application/json" in content_type_hdr:
             try:
                 body = await request.json()
@@ -602,12 +614,17 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             use_json = (
                 _as_bool(body.get("json_mode"))
                 if body.get("json_mode") is not None
-                else fast_mode
+                else False
             )
+            raw_temporary = (
+                body.get("temporary")
+                if body.get("temporary") is not None
+                else request.query_params.get("temporary")
+                if request.query_params.get("temporary") is not None
+                else request.headers.get("x-temporary")
+            )
+            resolved_temporary = _as_bool(raw_temporary) if raw_temporary is not None else None
             json_schema = body.get("json_schema")
-            # Opt-in streaming only: default off, so every existing
-            # client keeps getting the same single JSON response.
-            use_stream = _as_bool(body.get("stream"))
 
             raw_images = (
                 body.get("images")
@@ -630,7 +647,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
                     raise HTTPException(
                         status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                        detail="Total upload payload exceeds 4.5 MB limit.",
+                        detail=f"Total upload payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
                     )
                 saved_paths.append(staged_path)
         else:
@@ -661,10 +678,17 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             use_json = (
                 _as_bool(form.get("json_mode"))
                 if form.get("json_mode") is not None
-                else fast_mode
+                else False
             )
+            raw_temporary = (
+                form.get("temporary")
+                if form.get("temporary") is not None
+                else request.query_params.get("temporary")
+                if request.query_params.get("temporary") is not None
+                else request.headers.get("x-temporary")
+            )
+            resolved_temporary = _as_bool(raw_temporary) if raw_temporary is not None else None
             json_schema = None
-            use_stream = _as_bool(form.get("stream"))
 
             raw_items = [
                 *form.getlist("files"),
@@ -685,7 +709,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                     if len(raw_bytes) > MAX_SINGLE_FILE_BYTES:
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail=f"Image #{img_idx} exceeds {MAX_SINGLE_FILE_BYTES // 1_000_000} MB limit.",
+                            detail=f"Image #{img_idx} exceeds {MAX_SINGLE_FILE_LIMIT_LABEL} limit.",
                         )
                     ctype = _detect_mime_from_bytes(
                         raw_bytes, (getattr(upload, "content_type", "") or "").lower()
@@ -699,7 +723,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                     if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail="Total upload payload exceeds 4.5 MB limit.",
+                            detail=f"Total upload payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
                         )
                     ext = MIME_TO_EXT[ctype]
                     target_path = temp_dir / f"img_{img_idx}{ext}"
@@ -712,7 +736,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                     if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
                         raise HTTPException(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                            detail="Total upload payload exceeds 4.5 MB limit.",
+                            detail=f"Total upload payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
                         )
                     saved_paths.append(staged_path)
 
@@ -730,70 +754,6 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 },
             )
 
-        if use_stream:
-            # Opt-in SSE: the same generation, but text arrives as it
-            # is written instead of one JSON at the end. Default (no
-            # "stream" flag) is unchanged. Usage is recorded when the
-            # stream finishes and reported in the final event, since
-            # response headers cannot be set after streaming starts.
-            # The temp dir is owned by the generator: the outer
-            # finally must not delete it before the stream runs.
-            streaming = True
-
-            async def generate_sse():
-                try:
-                    async for event in run_stateless_generate_stream(
-                        prompt=clean_prompt,
-                        file_paths=saved_paths,
-                        requested_model=req_model,
-                        thinking_mode=resolved_req_thinking_mode,
-                        extended_thinking=use_thinking,
-                        json_mode=use_json,
-                        json_schema=json_schema,
-                    ):
-                        if event["type"] == "delta":
-                            payload: Dict[str, Any] = {
-                                "delta": event["text"],
-                                "done": False,
-                            }
-                            if event.get("reset"):
-                                payload["reset"] = True
-                            yield f"data: {json.dumps(payload)}\n\n"
-                        elif event["type"] == "done":
-                            res = event["result"]
-                            text = str(res.get("text") or "")
-                            thoughts = str(res.get("thoughts") or "")
-                            active_model = str(res.get("model") or req_model)
-                            active_thinking_mode = str(
-                                res.get("thinking_mode") or resolved_req_thinking_mode
-                            )
-                            thinking_enabled = bool(res.get("thinking_enabled"))
-                            prompt_tokens = est_prompt_tokens
-                            completion_tokens = _estimate_tokens(text) + (
-                                _estimate_tokens(thoughts) if thoughts else 0
-                            )
-                            record_completed_usage(
-                                active_model,
-                                prompt_tokens,
-                                _estimate_tokens(text),
-                                _estimate_tokens(thoughts) if thoughts else 0,
-                            )
-                            duration_ms = max(
-                                1, int(round((time.time() - started_at) * 1000))
-                            )
-                            yield f"data: {json.dumps({'success': True, 'mode': 'fast_binary' if fast_mode else 'standard', 'model': active_model, 'thinking_mode': active_thinking_mode, 'thinking_enabled': thinking_enabled, 'thoughts': thoughts, 'images_processed': len(saved_paths), 'payload_bytes': total_bytes, 'duration_ms': duration_ms, 'text': text, 'done': True, 'usage': {'prompt_tokens': prompt_tokens, 'completion_tokens': completion_tokens, 'total_tokens': prompt_tokens + completion_tokens}})}\n\n"
-                            yield "data: [DONE]\n\n"
-                except GenerationServiceError as exc:
-                    yield f"data: {json.dumps({'error': exc.message, 'code': exc.code, 'done': True})}\n\n"
-                    yield "data: [DONE]\n\n"
-                except Exception as exc:  # noqa: BLE001 — surfaced as an SSE error event
-                    yield f"data: {json.dumps({'error': str(exc), 'code': 'STREAM_ERROR', 'done': True})}\n\n"
-                    yield "data: [DONE]\n\n"
-                finally:
-                    shutil.rmtree(temp_dir, ignore_errors=True)
-
-            return StreamingResponse(generate_sse(), media_type="text/event-stream")
-
         gen_res = await run_stateless_generate(
             prompt=clean_prompt,
             file_paths=saved_paths,
@@ -802,6 +762,8 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             thinking_mode=resolved_req_thinking_mode,
             json_mode=use_json,
             json_schema=json_schema,
+            temporary=resolved_temporary,
+            fast_mode=fast_mode,
         )
         text = str(gen_res.get("text") or "")
         thoughts = str(gen_res.get("thoughts") or "")
@@ -825,6 +787,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 "model": active_model,
                 "thinking_mode": active_thinking_mode,
                 "thinking_enabled": thinking_enabled,
+                "temporary": bool(gen_res.get("temporary", True)),
                 "thoughts": thoughts,
                 "images_processed": len(saved_paths),
                 "payload_bytes": total_bytes,
@@ -836,8 +799,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
         logger.warning("Generation failed: code=%s status=%d", exc.code, exc.status_code)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:
-        if not streaming:
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.post("/api/generate")
@@ -907,7 +869,10 @@ async def openai_chat_completions(
 
         total_bytes = sum(p.stat().st_size for p in saved_paths)
         if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Total image payload exceeds 4.5 MB limit.")
+            raise HTTPException(
+                status_code=413,
+                detail=f"Total image payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
+            )
 
         resp_fmt = body.response_format or {}
         use_json = resp_fmt.get("type") in {"json_object", "json_schema"}
@@ -1175,7 +1140,13 @@ async def claude_messages(
         if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
             return JSONResponse(
                 status_code=413,
-                content={"type": "error", "error": {"type": "invalid_request_error", "message": "Total image payload exceeds 4.5 MB limit."}},
+                content={
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": f"Total image payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
+                    },
+                },
             )
 
         req_model = str(body.get("model") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
@@ -1417,7 +1388,10 @@ async def gemini_native_generate(
 
         total_bytes = sum(p.stat().st_size for p in saved_paths)
         if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="Total image payload exceeds 4.5 MB limit.")
+            raise HTTPException(
+                status_code=413,
+                detail=f"Total image payload exceeds {MAX_TOTAL_LIMIT_LABEL} limit.",
+            )
 
         gen_cfg = body.get("generationConfig") if isinstance(body.get("generationConfig"), dict) else {}
         resp_mime = str(gen_cfg.get("responseMimeType") or gen_cfg.get("response_mime_type") or "").lower()
