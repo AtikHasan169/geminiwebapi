@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -18,7 +19,11 @@ for _p in (_PROJECT_ROOT, _API_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args: Any, **_kwargs: Any) -> bool:
+        return False
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -51,9 +56,11 @@ try:
         _build_public_models_from_client,
         discover_models,
         normalize_thinking_mode,
+        prewarm_gemini_session,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
+        run_stateless_generate_stream,
     )
 except ImportError:
     from auth import (  # type: ignore[no-redef]
@@ -82,9 +89,11 @@ except ImportError:
         _build_public_models_from_client,
         discover_models,
         normalize_thinking_mode,
+        prewarm_gemini_session,
         refresh_cookies_session,
         reset_persistent_client,
         run_stateless_generate,
+        run_stateless_generate_stream,
     )
 
 try:
@@ -129,6 +138,15 @@ app.add_middleware(
 
 # NID/BRN identity check (no-auth endpoints, usage-counted OCR).
 register_identity_routes(app)
+
+
+@app.on_event("startup")
+async def _startup_prewarm() -> None:
+    if not os.getenv("VERCEL"):
+        try:
+            asyncio.create_task(prewarm_gemini_session())
+        except Exception:
+            pass
 
 
 class LoginRequest(BaseModel):
@@ -462,8 +480,11 @@ PYTHON_EXPORT_FILES = [
     "api/cookie_store.py",
     "api/gemini_service.py",
     "api/auth.py",
+    "api/identity_check.py",
+    "api/identity_routes.py",
     "requirements.txt",
     "vercel.json",
+    "railway.json",
     "Dockerfile",
     "README.md",
 ]
@@ -496,7 +517,8 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
     temp_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
     total_bytes = 0
-    default_model = "gemini-2.5-flash"
+    default_model = "gemini-3.5-flash-lite" if fast_mode else "gemini-3.6-flash"
+    streaming = False
 
     try:
         if content_type_hdr.startswith("image/") or "application/octet-stream" in content_type_hdr:
@@ -548,6 +570,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
             raw_json_mode = request.query_params.get("json_mode") or request.headers.get("x-json-mode")
             use_json = _as_bool(raw_json_mode) if raw_json_mode is not None else fast_mode
             json_schema = None
+            use_stream = _as_bool(request.query_params.get("stream") or request.headers.get("x-stream"))
         elif "application/json" in content_type_hdr:
             try:
                 body = await request.json()
@@ -582,6 +605,9 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 else fast_mode
             )
             json_schema = body.get("json_schema")
+            # Opt-in streaming only: default off, so every existing
+            # client keeps getting the same single JSON response.
+            use_stream = _as_bool(body.get("stream"))
 
             raw_images = (
                 body.get("images")
@@ -638,6 +664,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 else fast_mode
             )
             json_schema = None
+            use_stream = _as_bool(form.get("stream"))
 
             raw_items = [
                 *form.getlist("files"),
@@ -703,6 +730,70 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
                 },
             )
 
+        if use_stream:
+            # Opt-in SSE: the same generation, but text arrives as it
+            # is written instead of one JSON at the end. Default (no
+            # "stream" flag) is unchanged. Usage is recorded when the
+            # stream finishes and reported in the final event, since
+            # response headers cannot be set after streaming starts.
+            # The temp dir is owned by the generator: the outer
+            # finally must not delete it before the stream runs.
+            streaming = True
+
+            async def generate_sse():
+                try:
+                    async for event in run_stateless_generate_stream(
+                        prompt=clean_prompt,
+                        file_paths=saved_paths,
+                        requested_model=req_model,
+                        thinking_mode=resolved_req_thinking_mode,
+                        extended_thinking=use_thinking,
+                        json_mode=use_json,
+                        json_schema=json_schema,
+                    ):
+                        if event["type"] == "delta":
+                            payload: Dict[str, Any] = {
+                                "delta": event["text"],
+                                "done": False,
+                            }
+                            if event.get("reset"):
+                                payload["reset"] = True
+                            yield f"data: {json.dumps(payload)}\n\n"
+                        elif event["type"] == "done":
+                            res = event["result"]
+                            text = str(res.get("text") or "")
+                            thoughts = str(res.get("thoughts") or "")
+                            active_model = str(res.get("model") or req_model)
+                            active_thinking_mode = str(
+                                res.get("thinking_mode") or resolved_req_thinking_mode
+                            )
+                            thinking_enabled = bool(res.get("thinking_enabled"))
+                            prompt_tokens = est_prompt_tokens
+                            completion_tokens = _estimate_tokens(text) + (
+                                _estimate_tokens(thoughts) if thoughts else 0
+                            )
+                            record_completed_usage(
+                                active_model,
+                                prompt_tokens,
+                                _estimate_tokens(text),
+                                _estimate_tokens(thoughts) if thoughts else 0,
+                            )
+                            duration_ms = max(
+                                1, int(round((time.time() - started_at) * 1000))
+                            )
+                            yield f"data: {json.dumps({'success': True, 'mode': 'fast_binary' if fast_mode else 'standard', 'model': active_model, 'thinking_mode': active_thinking_mode, 'thinking_enabled': thinking_enabled, 'thoughts': thoughts, 'images_processed': len(saved_paths), 'payload_bytes': total_bytes, 'duration_ms': duration_ms, 'text': text, 'done': True, 'usage': {'prompt_tokens': prompt_tokens, 'completion_tokens': completion_tokens, 'total_tokens': prompt_tokens + completion_tokens}})}\n\n"
+                            yield "data: [DONE]\n\n"
+                except GenerationServiceError as exc:
+                    yield f"data: {json.dumps({'error': exc.message, 'code': exc.code, 'done': True})}\n\n"
+                    yield "data: [DONE]\n\n"
+                except Exception as exc:  # noqa: BLE001 — surfaced as an SSE error event
+                    yield f"data: {json.dumps({'error': str(exc), 'code': 'STREAM_ERROR', 'done': True})}\n\n"
+                    yield "data: [DONE]\n\n"
+                finally:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+
+            return StreamingResponse(generate_sse(), media_type="text/event-stream")
+
         gen_res = await run_stateless_generate(
             prompt=clean_prompt,
             file_paths=saved_paths,
@@ -745,7 +836,8 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
         logger.warning("Generation failed: code=%s status=%d", exc.code, exc.status_code)
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        if not streaming:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @app.post("/api/generate")
@@ -1407,12 +1499,20 @@ async def gemini_native_generate(
 
 
 if not os.getenv("VERCEL"):
+    from fastapi.responses import FileResponse
     from fastapi.staticfiles import StaticFiles
 
     _root_dir = Path(__file__).resolve().parent.parent
     _dist_dir = _root_dir / "dist"
     _frontend_dir = _root_dir / "frontend"
-    if _dist_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(_dist_dir), html=True), name="frontend")
-    elif _frontend_dir.is_dir():
-        app.mount("/", StaticFiles(directory=str(_frontend_dir), html=True), name="frontend")
+    _spa_dir = _dist_dir if _dist_dir.is_dir() else (_frontend_dir if _frontend_dir.is_dir() else None)
+
+    if _spa_dir is not None:
+        _index_html = _spa_dir / "index.html"
+
+        @app.get("/admin", include_in_schema=False)
+        @app.get("/admin/{rest_of_path:path}", include_in_schema=False)
+        async def serve_spa_admin(rest_of_path: str = ""):
+            return FileResponse(str(_index_html))
+
+        app.mount("/", StaticFiles(directory=str(_spa_dir), html=True), name="frontend")

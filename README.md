@@ -56,6 +56,31 @@ resp.raise_for_status()
 print(resp.json()["text"])
 ```
 
+#### Streaming (opt-in) — `POST /api/generate` with `"stream": true`
+
+By default `/api/generate` (and `/api/generate/fast`) wait for the full answer and return one JSON object — every existing client keeps working exactly as before. Send `"stream": true` in the JSON body (or a `stream=true` form field, or `?stream=true` / `X-Stream: true` for raw-binary requests) and the same generation comes back as Server-Sent Events, text arriving as the model writes it — first words in about a second, like the Gemini website:
+
+```bash
+curl -N -X POST "http://localhost:3000/api/generate" \
+  -H "Authorization: Bearer YOUR_APP_PASSWORD" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Write a haiku about rain", "model": "gemini-3.6-flash", "stream": true}'
+```
+
+Events:
+
+```text
+data: {"delta": "Soft rain", "done": false}
+data: {"delta": " on the roof...", "done": false}
+data: {"success": true, "mode": "standard", "model": "gemini-3.6-flash", "thinking_mode": "off", "thinking_enabled": false, "thoughts": "", "images_processed": 0, "payload_bytes": 0, "duration_ms": 2140, "text": "Soft rain on the roof...", "done": true, "usage": {"prompt_tokens": 8, "completion_tokens": 12, "total_tokens": 20}}
+data: [DONE]
+```
+
+- Each `delta` is the new text since the previous event (append it). A rare `{"delta": "...", "reset": true}` means the model restarted the answer — replace your text instead of appending.
+- The final event carries the same fields as the normal JSON response, plus `"done": true` and `"usage"` (usage headers are not sent on streamed responses).
+- A failure mid-stream is `data: {"error": "...", "code": "...", "done": true}` followed by `[DONE]`, not a 500.
+- Streaming is a single attempt with no retry loop (a retry would re-emit the answer from the start) — on error, retry with the normal non-streaming request. With `json_mode` the deltas are raw text; the final event carries the validated JSON, exactly like the buffered path.
+
 #### Fast Binary Extraction (`POST /api/generate/fast` — Fastest & Lowest Overhead)
 
 For the fastest response time and ~35–50% smaller wire payload than Base64 JSON, send binary images directly (`WebP` or `JPEG`) to `POST /api/generate/fast`. It defaults to `gemini-flash` with `thinking=false` and `json_mode=true`, and accepts either `multipart/form-data` or a raw `Content-Type: image/webp` binary stream:
@@ -245,6 +270,18 @@ npm run build
 npm start
 ```
 
-### Vercel Deployment (React Studio + Python FastAPI Runtime)
+### Railway Deployment (24/7 Container · Multi-Stage Docker + React UI + Python FastAPI)
 
-`vercel.json` is pre-configured to compile the Vite React Studio (`dist/`) via `@vercel/static-build` and route all `/api/*`, `/v1/*`, `/claude/*`, `/v1beta/*`, and `/admin/*` requests to `api/index.py` while serving the SPA at `/` and `/admin`.
+`railway.json` and the multi-stage `Dockerfile` are pre-configured so the exact same repo works on **both Railway and Vercel**:
+
+1. **Push or Connect Repo to Railway**: In Railway, click **New Project &rarr; Deploy from GitHub repo** (or run `railway up` via the Railway CLI).
+2. **Automatic Multi-Stage Build**: Railway reads `railway.json` and builds `Dockerfile` (Stage 1 compiles the Vite React Studio into `dist/`; Stage 2 runs Python FastAPI `uvicorn api.index:app` bound to Railway's dynamic `${PORT:-8000}` with healthchecks on `/api/health`).
+3. **Database / Persistence on Railway** (choose either):
+   - **Option A — Railway MongoDB Service or Atlas (`MONGO_URL` / `MONGODB_URI`)**: Add a MongoDB service in your Railway project and reference `${{MongoDB.MONGO_URL}}` (or set `MONGODB_URI` to MongoDB Atlas). The gateway automatically detects both `MONGODB_URI` and Railway's `MONGO_URL`.
+   - **Option B — Railway Persistent Volume**: Attach a Railway Volume (e.g. mounted at `/data`). The gateway automatically detects `RAILWAY_VOLUME_MOUNT_PATH` and stores encrypted cookies and usage quotas on the persistent volume.
+4. **Environment Variables**: Set `APP_PASSWORD` (recommended) in Railway **Variables**. Because Railway runs a persistent container, `GEMINI_AUTO_REFRESH=true` stays active 24/7 to rotate `__Secure-1PSIDTS` tokens in the background.
+
+### Vercel Deployment (Serverless · React Studio + Python FastAPI Runtime)
+
+`vercel.json` is pre-configured to compile the Vite React Studio (`dist/`) via `@vercel/static-build` and route all `/api/*`, `/v1/*`, `/claude/*`, `/v1beta/*`, and `/admin/*` requests to `api/index.py` while serving the SPA at `/` and `/admin`. Set `MONGODB_URI` and `APP_PASSWORD` in Vercel Project Environment Variables.
+
