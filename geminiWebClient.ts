@@ -121,9 +121,35 @@ interface GeminiSessionContext {
   sessionId: string | null;
   language: string;
   pushId: string;
+  pctx: string;
   authUser: string;
   clientSessionId: string;
   reqId: number;
+}
+
+const GEMINI_UPLOAD_AUTH = 'Basic c2F2ZXM6cyNMdGhlNmxzd2F2b0RsN3J1d1U=';
+const UPLOAD_HOST_CLIENTS6 = 'https://push.clients6.google.com/upload/';
+const UPLOAD_HOST_FALLBACK = 'https://content-push.googleapis.com/upload';
+
+function isTemporaryChatEnabled(): boolean {
+  const raw = String(process.env.GEMINI_TEMPORARY ?? 'true').trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+function makeSapisidHash(jar: Map<string, string>): string | null {
+  const sapisid = (
+    jar.get('SAPISID') ||
+    jar.get('__Secure-3PAPISID') ||
+    jar.get('__Secure-1PAPISID') ||
+    ''
+  ).trim();
+  if (!sapisid) return null;
+  const ts = Math.floor(Date.now() / 1000);
+  const digest = crypto
+    .createHash('sha1')
+    .update(`${ts} ${sapisid} https://gemini.google.com`, 'utf8')
+    .digest('hex');
+  return `SAPISIDHASH ${ts}_${digest}`;
 }
 
 interface HttpResponseData {
@@ -469,12 +495,34 @@ function buildModelHeader(
   model: DiscoveredModel,
   clientSessionId: string,
   extendedThinking: boolean,
+  thinkWireOverride?: number,
 ): Record<string, string> {
-  const tail = model.capacityField === 13 ? `null,${model.capacity}` : `${model.capacity}`;
-  const headerArr = JSON.parse(
-    `[1,null,null,null,${JSON.stringify(model.modelId)},null,null,0,[4,5,6,8],null,null,${tail},null,null,${model.modelNumber}]`,
-  ) as unknown[];
-  headerArr.push(extendedThinking ? 2 : 1, clientSessionId);
+  void clientSessionId;
+  const thinkWire =
+    typeof thinkWireOverride === 'number' ? thinkWireOverride : extendedThinking ? 2 : 1;
+  // zexadev/gemini-web2api-go (gemini.go line 535):
+  // Fixed 17-element JSPB array where array index N maps strictly to Protobuf field N+1.
+  // Index 4 = hexID, Index 11 = 1 (always fixed), Index 14 = mode, Index 15 = thinkWire,
+  // Index 16 = fresh per-request UUID.
+  const headerArr: unknown[] = [
+    1,
+    null,
+    null,
+    null,
+    model.modelId,
+    null,
+    null,
+    0,
+    [4, 5, 6, 8],
+    null,
+    null,
+    1,
+    null,
+    null,
+    model.modelNumber,
+    thinkWire,
+    crypto.randomUUID(),
+  ];
   return {
     [MODEL_HEADER_KEY]: JSON.stringify(headerArr),
     'x-goog-ext-73010989-jspb': '[0]',
@@ -593,10 +641,10 @@ function parseModelsFromBatchExec(rawText: string): {
 
 export function classifyModelCategory(name: string): PublicModelInfo['category'] {
   const lower = name.toLowerCase();
-  if (lower.includes('research')) return 'research';
+  if (lower.includes('research') || lower.includes('carbon') || lower.includes('argon')) return 'research';
   if (lower.includes('thinking') || lower.includes('reasoning')) return 'thinking';
-  if (lower.includes('flash')) return 'flash';
-  if (lower.includes('pro') || lower.includes('advanced') || lower.includes('ultra')) return 'pro';
+  if (lower.includes('flash') || lower.includes('hydrogen') || lower.includes('lite')) return 'flash';
+  if (lower.includes('pro') || lower.includes('neon') || lower.includes('advanced') || lower.includes('ultra')) return 'pro';
   return 'other';
 }
 
@@ -610,46 +658,73 @@ const ALL_PROTOCOLS: Array<'multipart' | 'openai' | 'claude' | 'gemini'> = [
 const ALL_THINKING_MODES: ThinkingMode[] = ['off', 'auto', 'minimal', 'low', 'medium', 'high'];
 
 /**
- * Real Gemini Web upstream model identifiers (from gemini.google.com / gemini-webapi).
- * Merged with live account discovery (`otAQ7b`) so all real Gemini Web models are addressable
- * without any fake or dummy model placeholders.
+ * Real Gemini Web upstream model identifiers from zexadev/gemini-web2api-go (Nov 2026 protocol).
+ * Includes full backward-compatible aliases so existing API callers and UI presets route to live hex IDs.
  */
 export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
   {
-    modelId: '56fdd199312815e2',
-    modelName: 'gemini-2.5-flash',
-    displayName: 'Gemini 2.5 Flash',
-    description: 'Fast all-round multimodal model on Gemini Web (upstream ID 56fdd199312815e2).',
+    modelId: 'fbb127bbb056c959',
+    modelName: 'gemini-3.6-flash',
+    displayName: 'Gemini 3.6 Flash',
+    description:
+      'Balanced default multimodal Flash model on Gemini Web (zexadev Nov 2026 upstream ID fbb127bbb056c959, mode #1).',
     capacity: 1,
     capacityField: 12,
     modelNumber: 1,
     isAvailable: true,
-    aliases: ['56fdd199312815e2', 'gemini-2.5-flash', '2.5-flash', 'flash', 'gemini-flash'],
+    aliases: [
+      'fbb127bbb056c959',
+      'gemini-3.6-flash',
+      '3.6-flash',
+      'gemini-2.5-flash',
+      '2.5-flash',
+      'flash',
+      'gemini-flash',
+    ],
     liveDiscovered: false,
   },
   {
-    modelId: 'e051ce1aa80aa576',
-    modelName: 'gemini-2.5-pro',
-    displayName: 'Gemini 2.5 Pro',
-    description: 'High-capability reasoning, coding, and complex analysis model (upstream ID e051ce1aa80aa576).',
-    capacity: 2,
-    capacityField: 12,
-    modelNumber: 2,
-    isAvailable: true,
-    aliases: ['e051ce1aa80aa576', 'gemini-2.5-pro', '2.5-pro', 'pro', 'gemini-pro'],
-    liveDiscovered: false,
-  },
-  {
-    modelId: '9d8ca3786ebdfbea',
-    modelName: 'gemini-2.5-flash-thinking',
-    displayName: 'Gemini 2.5 Flash Thinking',
-    description: 'Dedicated multi-step reasoning model with live thought trace output (upstream ID 9d8ca3786ebdfbea).',
+    modelId: 'cf41b0e0dd7d53e5',
+    modelName: 'gemini-3.5-flash-lite',
+    displayName: 'Gemini 3.5 Flash-Lite',
+    description:
+      'Ultra-fast ~1s lightweight multimodal & captcha OCR model on Gemini Web (zexadev Nov 2026 upstream ID cf41b0e0dd7d53e5, mode #6).',
     capacity: 1,
     capacityField: 12,
-    modelNumber: 3,
+    modelNumber: 6,
     isAvailable: true,
     aliases: [
-      '9d8ca3786ebdfbea',
+      'cf41b0e0dd7d53e5',
+      'gemini-3.5-flash-lite',
+      '3.5-flash-lite',
+      'flash-lite',
+      'gemini-flash-lite',
+      'lite',
+    ],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '56fdd199312815e2',
+    modelName: 'gemini-4-hydrogen',
+    displayName: 'Gemini 4 Hydrogen (3.8 Flash)',
+    description:
+      'High-speed signed-in multimodal & reasoning model on Gemini Web (zexadev Nov 2026 upstream ID 56fdd199312815e2, mode #1).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: [
+      '56fdd199312815e2',
+      'gemini-4-hydrogen',
+      '4-hydrogen',
+      'hydrogen',
+      'gemini-3.8-flash',
+      '3.8-flash',
+      'gemini-3.7-flash',
+      '3.7-flash',
+      'gemini-3.0-flash',
+      '3.0-flash',
+      'gemini-3-flash',
       'gemini-2.5-flash-thinking',
       '2.5-flash-thinking',
       'thinking',
@@ -658,51 +733,107 @@ export const REAL_GEMINI_WEB_MODELS: DiscoveredModel[] = [
     liveDiscovered: false,
   },
   {
-    modelId: '307bc569b3d25a93',
-    modelName: 'gemini-3.0-flash',
-    displayName: 'Gemini 3.0 Flash',
-    description: 'Next-generation low-latency multimodal Gemini Web model (upstream ID 307bc569b3d25a93).',
-    capacity: 1,
-    capacityField: 12,
-    modelNumber: 1,
-    isAvailable: true,
-    aliases: ['307bc569b3d25a93', 'gemini-3.0-flash', '3.0-flash', 'gemini-3-flash'],
-    liveDiscovered: false,
-  },
-  {
-    modelId: '203e6bb81620bcfe',
-    modelName: 'gemini-3.0-pro',
-    displayName: 'Gemini 3.0 Pro',
-    description: 'Next-generation flagship reasoning and coding model on Gemini Web (upstream ID 203e6bb81620bcfe).',
-    capacity: 2,
-    capacityField: 12,
-    modelNumber: 2,
-    isAvailable: true,
-    aliases: ['203e6bb81620bcfe', 'gemini-3.0-pro', '3.0-pro', 'gemini-3-pro'],
-    liveDiscovered: false,
-  },
-  {
-    modelId: 'b1e46a6037e6aa9f',
-    modelName: 'gemini-3.0-flash-thinking',
-    displayName: 'Gemini 3.0 Flash Thinking',
-    description: 'Next-generation extended reasoning model with upstream thought streaming (upstream ID b1e46a6037e6aa9f).',
+    modelId: 'e6fa609c3fa255c0',
+    modelName: 'gemini-4-neon',
+    displayName: 'Gemini 4 Neon (3.1 Pro)',
+    description:
+      'Deeper multi-step analysis, coding, and reasoning model replacing 3.1 Pro (zexadev Nov 2026 upstream ID e6fa609c3fa255c0, mode #3).',
     capacity: 2,
     capacityField: 12,
     modelNumber: 3,
     isAvailable: true,
-    aliases: ['b1e46a6037e6aa9f', 'gemini-3.0-flash-thinking', '3.0-flash-thinking', 'gemini-3-thinking'],
+    aliases: [
+      'e6fa609c3fa255c0',
+      'gemini-4-neon',
+      '4-neon',
+      'neon',
+      'gemini-3.1-pro',
+      '3.1-pro',
+      'gemini-2.5-pro',
+      '2.5-pro',
+      'pro',
+      'gemini-pro',
+      'gemini-3.0-flash-thinking',
+      '3.0-flash-thinking',
+      'gemini-3-thinking',
+    ],
     liveDiscovered: false,
   },
   {
-    modelId: 'cd472a54d2ab8b9b',
-    modelName: 'gemini-deep-research',
-    displayName: 'Gemini Deep Research',
-    description: 'Deep Research synthesis and extended analytical reasoning model (upstream ID cd472a54d2ab8b9b).',
+    modelId: '95a4c0abcba24364',
+    modelName: 'gemini-4-carbon',
+    displayName: 'Gemini 4 Carbon (4 Argon)',
+    description:
+      'Flagship complex reasoning, deep research, and architecture model (zexadev Nov 2026 upstream ID 95a4c0abcba24364, mode #8).',
     capacity: 2,
     capacityField: 12,
-    modelNumber: 4,
+    modelNumber: 8,
     isAvailable: true,
-    aliases: ['cd472a54d2ab8b9b', 'gemini-deep-research', 'deep-research'],
+    aliases: [
+      '95a4c0abcba24364',
+      'gemini-4-carbon',
+      '4-carbon',
+      'carbon',
+      'gemini-4-argon',
+      '4-argon',
+      'argon',
+      'gemini-3.0-pro',
+      '3.0-pro',
+      'gemini-3-pro',
+      'gemini-deep-research',
+      'deep-research',
+    ],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'fbb127bbb056c959',
+    modelName: 'gemini-2.5-flash',
+    displayName: 'Gemini 2.5 Flash (→ 3.6 Flash)',
+    description: 'Compatible alias routed to live Gemini 3.6 Flash (upstream ID fbb127bbb056c959, mode #1).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: ['gemini-2.5-flash', '2.5-flash'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '56fdd199312815e2',
+    modelName: 'gemini-3.0-flash',
+    displayName: 'Gemini 3.0 Flash (→ 4 Hydrogen)',
+    description:
+      'Compatible alias routed to live Gemini 4 Hydrogen / 3.8 Flash (upstream ID 56fdd199312815e2, mode #1).',
+    capacity: 1,
+    capacityField: 12,
+    modelNumber: 1,
+    isAvailable: true,
+    aliases: ['gemini-3.0-flash', '3.0-flash', 'gemini-3-flash'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: 'e6fa609c3fa255c0',
+    modelName: 'gemini-2.5-pro',
+    displayName: 'Gemini 2.5 Pro (→ 4 Neon)',
+    description:
+      'Compatible alias routed to live Gemini 4 Neon / 3.1 Pro (upstream ID e6fa609c3fa255c0, mode #3).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 3,
+    isAvailable: true,
+    aliases: ['gemini-2.5-pro', '2.5-pro'],
+    liveDiscovered: false,
+  },
+  {
+    modelId: '95a4c0abcba24364',
+    modelName: 'gemini-3.0-pro',
+    displayName: 'Gemini 3.0 Pro (→ 4 Carbon)',
+    description:
+      'Compatible alias routed to live Gemini 4 Carbon / 4 Argon (upstream ID 95a4c0abcba24364, mode #8).',
+    capacity: 2,
+    capacityField: 12,
+    modelNumber: 8,
+    isAvailable: true,
+    aliases: ['gemini-3.0-pro', '3.0-pro', 'gemini-3-pro'],
     liveDiscovered: false,
   },
 ];
@@ -788,10 +919,9 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
 
   for (const catalogModel of REAL_GEMINI_WEB_MODELS) {
     const key = catalogModel.modelName.toLowerCase();
-    const idKey = catalogModel.modelId.toLowerCase();
-    if (seenNames.has(key) || seenIds.has(idKey)) continue;
+    if (seenNames.has(key)) continue;
     seenNames.add(key);
-    seenIds.add(idKey);
+    seenIds.add(catalogModel.modelId.toLowerCase());
     const category = classifyModelCategory(
       `${catalogModel.modelName} ${catalogModel.displayName} ${catalogModel.description}`,
     );
@@ -808,7 +938,7 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
       supportsVision: true,
       protocols: ALL_PROTOCOLS,
       isAvailable: true,
-      isAlias: false,
+      isAlias: catalogModel.displayName.includes('→'),
       description: catalogModel.description,
     });
   }
@@ -817,12 +947,16 @@ export function buildPublicModelList(discovered: DiscoveredModel[]): PublicModel
 }
 
 function mergeCandidatePool(liveModels: DiscoveredModel[]): DiscoveredModel[] {
-  const pool: DiscoveredModel[] = [...liveModels];
-  const seenIds = new Set(liveModels.map((m) => m.modelId.toLowerCase()));
-  const seenNames = new Set(liveModels.map((m) => m.modelName.toLowerCase()));
-  for (const cat of REAL_GEMINI_WEB_MODELS) {
-    if (!seenIds.has(cat.modelId.toLowerCase()) && !seenNames.has(cat.modelName.toLowerCase())) {
-      pool.push(cat);
+  const pool: DiscoveredModel[] = [...REAL_GEMINI_WEB_MODELS];
+  const seenIds = new Set(pool.map((m) => m.modelId.toLowerCase()));
+  const seenNames = new Set(pool.map((m) => m.modelName.toLowerCase()));
+  for (const live of liveModels) {
+    const lid = live.modelId.toLowerCase();
+    const lname = live.modelName.toLowerCase();
+    if (lid && !seenIds.has(lid) && !seenNames.has(lname)) {
+      pool.push(live);
+      seenIds.add(lid);
+      seenNames.add(lname);
     }
   }
   return pool;
@@ -1026,7 +1160,8 @@ async function batchExecute(
 function extractSnlm0eToken(html: string): string | null {
   return (
     extractRegexGroup(html, /"SNlM0e"\s*:\s*"([^"]+)"/) ||
-    extractRegexGroup(html, /'SNlM0e'\s*:\s*'([^']+)'/)
+    extractRegexGroup(html, /'SNlM0e'\s*:\s*'([^']+)'/) ||
+    extractRegexGroup(html, /\["SNlM0e"\s*,\s*"([^"]+)"\]/)
   );
 }
 
@@ -1071,9 +1206,14 @@ async function initSessionFromCredentials(
 
   let accessToken = extractSnlm0eToken(res.body);
   if (!accessToken) {
+    const rotateJar = new Map<string, string>();
+    for (const k of ['__Secure-1PSID', '__Secure-1PSIDTS']) {
+      const v = jar.get(k);
+      if (v) rotateJar.set(k, v);
+    }
     await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
       method: 'POST',
-      jar,
+      jar: rotateJar,
       headers: {
         'Content-Type': 'application/json',
         Origin: 'https://accounts.google.com',
@@ -1081,6 +1221,9 @@ async function initSessionFromCredentials(
       body: '[000,"-0000000000000000000"]',
       timeoutMs: 15_000,
     }).catch(() => {});
+    for (const [k, v] of rotateJar.entries()) {
+      if (k && v) jar.set(k, v);
+    }
 
     res = await tryInitSlot(authUser);
     accessToken = extractSnlm0eToken(res.body);
@@ -1119,6 +1262,7 @@ async function initSessionFromCredentials(
     sessionId: extractRegexGroup(res.body, /"FdrFJe"\s*:\s*"([^"]+)"/),
     language: extractRegexGroup(res.body, /"TuX5cc"\s*:\s*"([^"]+)"/) || DEFAULT_LANGUAGE,
     pushId: extractRegexGroup(res.body, /"qKIAYe"\s*:\s*"([^"]+)"/) || DEFAULT_PUSH_ID,
+    pctx: extractRegexGroup(res.body, /"Ylro7b"\s*:\s*"([^"]+)"/) || '',
     authUser,
     clientSessionId: crypto.randomUUID().toUpperCase(),
     reqId: 10_000 + Math.floor(Math.random() * 89_999),
@@ -1155,10 +1299,15 @@ export async function rotateGoogleSessionCookies(input: CookieCredentialsInput):
     );
   }
 
-  // Proactively call RotateCookies before verifying SNlM0e on /app
+  // Proactively call RotateCookies with only 1PSID & 1PSIDTS (zexadev rotate.go) before verifying SNlM0e on /app
+  const rotateJar = new Map<string, string>();
+  for (const k of ['__Secure-1PSID', '__Secure-1PSIDTS']) {
+    const v = jar.get(k);
+    if (v) rotateJar.set(k, v);
+  }
   await httpsRequestRaw('https://accounts.google.com/RotateCookies', {
     method: 'POST',
-    jar,
+    jar: rotateJar,
     headers: {
       'Content-Type': 'application/json',
       Origin: 'https://accounts.google.com',
@@ -1166,6 +1315,9 @@ export async function rotateGoogleSessionCookies(input: CookieCredentialsInput):
     body: '[000,"-0000000000000000000"]',
     timeoutMs: 15_000,
   }).catch(() => {});
+  for (const [k, v] of rotateJar.entries()) {
+    if (k && v) jar.set(k, v);
+  }
 
   const refreshedInput: CookieCredentialsInput = {
     cookieHeader: input.cookieHeader ? formatCookieHeader(jar) : undefined,
@@ -1193,7 +1345,6 @@ async function getOrInitSession(
       const clonedCtx: GeminiSessionContext = {
         ...cached.ctx,
         cookies: new Map(cached.ctx.cookies),
-        clientSessionId: crypto.randomUUID().toUpperCase(),
       };
       return { ctx: clonedCtx, wasCached: true, cacheKey };
     }
@@ -1257,26 +1408,110 @@ export async function discoverGeminiAccountModels(input: CookieCredentialsInput)
 async function uploadImageToGemini(
   ctx: GeminiSessionContext,
   file: UploadedImageInput,
-): Promise<string> {
-  const boundary = `----GeminiBoundary${crypto.randomBytes(12).toString('hex')}`;
+): Promise<{ ref: string; safeName: string; mimeType: string }> {
   const safeName = file.filename.replace(/["\r\n]/g, '_') || 'image.jpg';
+  const mimeType = file.mimeType || 'image/jpeg';
+  const sizeStr = String(file.buffer.byteLength);
+
+  const clients6StartUrl =
+    ctx.authUser && ctx.authUser !== '0'
+      ? `${UPLOAD_HOST_CLIENTS6}?authuser=${encodeURIComponent(ctx.authUser)}`
+      : UPLOAD_HOST_CLIENTS6;
+
+  const baseHeaders: Record<string, string> = {
+    Origin: 'https://gemini.google.com',
+    Referer: 'https://gemini.google.com/',
+    'X-Tenant-Id': 'bard-storage',
+    'Push-ID': ctx.pushId || DEFAULT_PUSH_ID,
+    Accept: '*/*',
+    'Sec-CH-UA': '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
+    'Sec-CH-UA-Mobile': '?0',
+    'Sec-CH-UA-Platform': '"Windows"',
+    'Sec-Fetch-Site': 'same-site',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Dest': 'empty',
+  };
+  if (ctx.pctx) {
+    baseHeaders['X-Client-Pctx'] = ctx.pctx;
+  }
+
+  for (const [startUrl, includeBasicAuth] of [
+    [clients6StartUrl, false],
+    [UPLOAD_HOST_FALLBACK, true],
+  ] as const) {
+    try {
+      const startHeaders: Record<string, string> = {
+        ...baseHeaders,
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Protocol': 'resumable',
+        'X-Goog-Upload-Header-Content-Length': sizeStr,
+      };
+      if (includeBasicAuth) {
+        startHeaders.Authorization = GEMINI_UPLOAD_AUTH;
+        startHeaders.Size = sizeStr;
+      }
+
+      const startRes = await httpsRequestRaw(startUrl, {
+        method: 'POST',
+        jar: ctx.cookies,
+        headers: startHeaders,
+        body: Buffer.from(`File name: ${safeName}`, 'utf8'),
+        timeoutMs: 30_000,
+      });
+
+      const uploadUrlHeader = startRes.headers['x-goog-upload-url'];
+      const uploadUrl = Array.isArray(uploadUrlHeader)
+        ? uploadUrlHeader[0]?.trim()
+        : uploadUrlHeader?.trim();
+
+      if (startRes.statusCode >= 200 && startRes.statusCode < 300 && uploadUrl) {
+        const finalHeaders: Record<string, string> = {
+          ...baseHeaders,
+          'Content-Type': includeBasicAuth
+            ? mimeType
+            : 'application/x-www-form-urlencoded;charset=utf-8',
+          'X-Goog-Upload-Command': 'upload, finalize',
+          'X-Goog-Upload-Offset': '0',
+        };
+        if (includeBasicAuth) {
+          finalHeaders.Authorization = GEMINI_UPLOAD_AUTH;
+        }
+
+        const finRes = await httpsRequestRaw(uploadUrl, {
+          method: 'POST',
+          jar: ctx.cookies,
+          headers: finalHeaders,
+          body: file.buffer,
+          timeoutMs: 45_000,
+        });
+        const ref = finRes.body.trim();
+        if (finRes.statusCode >= 200 && finRes.statusCode < 300 && ref.startsWith('/')) {
+          return { ref, safeName, mimeType };
+        }
+      }
+    } catch {
+      // Try next upload endpoint
+    }
+  }
+
+  // Fallback: Authenticated multipart upload
+  const boundary = `----GeminiBoundary${crypto.randomBytes(12).toString('hex')}`;
   const headerPart = Buffer.from(
     `--${boundary}\r\n` +
       `Content-Disposition: form-data; name="file"; filename="${safeName}"\r\n` +
-      `Content-Type: ${file.mimeType}\r\n\r\n`,
+      `Content-Type: ${mimeType}\r\n\r\n`,
     'utf8',
   );
   const footerPart = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
   const multipartBody = Buffer.concat([headerPart, file.buffer, footerPart]);
 
-  const res = await httpsRequestRaw('https://content-push.googleapis.com/upload', {
+  const res = await httpsRequestRaw(UPLOAD_HOST_FALLBACK, {
     method: 'POST',
-    jar: new Map<string, string>(),
+    jar: ctx.cookies,
     headers: {
-      Origin: 'https://gemini.google.com',
-      Referer: 'https://gemini.google.com/',
-      'X-Tenant-Id': 'bard-storage',
-      'Push-ID': ctx.pushId,
+      ...baseHeaders,
+      Authorization: GEMINI_UPLOAD_AUTH,
       'Content-Type': `multipart/form-data; boundary=${boundary}`,
     },
     body: multipartBody,
@@ -1291,7 +1526,217 @@ async function uploadImageToGemini(
     );
   }
 
-  return res.body.trim();
+  return { ref: res.body.trim(), safeName, mimeType };
+}
+
+function inspectStreamProgress(rawText: string): {
+  sawDone: boolean;
+  sawError: boolean;
+  hasAnswer: boolean;
+} {
+  const frames = parseStreamingFrames(rawText);
+  let sawDone = false;
+  let sawError = false;
+  let hasAnswer = false;
+
+  for (const part of frames) {
+    if (!Array.isArray(part) || part.length === 0) continue;
+    if (part[0] === 'e') {
+      sawDone = true;
+      continue;
+    }
+
+    const part5 = part[5];
+    if (
+      Array.isArray(part5) &&
+      Array.isArray(part5[2]) &&
+      Array.isArray(part5[2][0]) &&
+      Array.isArray(part5[2][0][1]) &&
+      typeof part5[2][0][1][0] === 'number'
+    ) {
+      sawError = true;
+      continue;
+    }
+
+    const innerStr = part[2];
+    if (typeof innerStr !== 'string' || !innerStr) continue;
+    let partJson: unknown;
+    try {
+      partJson = JSON.parse(innerStr);
+    } catch {
+      continue;
+    }
+
+    if (partJson && typeof partJson === 'object' && !Array.isArray(partJson)) {
+      const field7 = (partJson as Record<string, unknown>)['7'];
+      if (Array.isArray(field7) && typeof field7[0] === 'string' && field7[0].trim()) {
+        hasAnswer = true;
+      }
+      continue;
+    }
+
+    if (!Array.isArray(partJson)) continue;
+    const candidates = partJson[4];
+    if (!Array.isArray(candidates) || candidates.length === 0) continue;
+    const firstCand = candidates[0];
+    if (!Array.isArray(firstCand)) continue;
+    if (
+      Array.isArray(firstCand[1]) &&
+      typeof firstCand[1][0] === 'string' &&
+      firstCand[1][0].trim()
+    ) {
+      hasAnswer = true;
+    }
+  }
+
+  return { sawDone, sawError, hasAnswer };
+}
+
+function httpsStreamGenerateRaw(
+  rawUrl: string,
+  options: {
+    headers: Record<string, string>;
+    body: string;
+    jar: Map<string, string>;
+    firstResponseTimeoutMs?: number;
+    streamIdleTimeoutMs?: number;
+  },
+): Promise<HttpResponseData> {
+  const firstResponseTimeoutMs = options.firstResponseTimeoutMs ?? 45_000;
+  const streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? 10_000;
+
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(rawUrl);
+    const headers: Record<string, string> = {
+      'User-Agent': USER_AGENT,
+      Accept: '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
+      Connection: 'keep-alive',
+      ...options.headers,
+    };
+    const cookieStr = formatCookieHeader(options.jar);
+    if (cookieStr) {
+      headers.Cookie = cookieStr;
+    }
+    headers['Content-Length'] = String(Buffer.byteLength(options.body, 'utf8'));
+
+    let settled = false;
+    let hasAnswer = false;
+    const chunks: Buffer[] = [];
+    let statusCode = 0;
+    let respHeaders: http.IncomingHttpHeaders = {};
+    let idleTimer: NodeJS.Timeout | null = null;
+
+    const clearTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const finishSuccess = (res?: http.IncomingMessage) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      try {
+        res?.destroy();
+      } catch {
+        // ignore
+      }
+      resolve({
+        statusCode,
+        headers: respHeaders,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+    };
+
+    const finishError = (err: Error, reqRef: http.ClientRequest) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      try {
+        reqRef.destroy();
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
+    const req = https.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method: 'POST',
+        headers,
+        agent: KEEP_ALIVE_HTTPS_AGENT,
+        maxHeaderSize: MAX_HEADER_SIZE,
+      },
+      (res) => {
+        mergeSetCookies(options.jar, res.headers['set-cookie']);
+        statusCode = res.statusCode ?? 0;
+        respHeaders = res.headers;
+
+        const armWatchdog = () => {
+          clearTimer();
+          const waitMs = hasAnswer ? streamIdleTimeoutMs : firstResponseTimeoutMs;
+          idleTimer = setTimeout(() => {
+            if (hasAnswer && chunks.length > 0) {
+              finishSuccess(res);
+            } else {
+              finishError(
+                new GeminiWebError('Timed out waiting for Gemini StreamGenerate response.', 504, 'TIMEOUT'),
+                req,
+              );
+            }
+          }, waitMs);
+        };
+
+        armWatchdog();
+
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          chunks.push(chunk);
+          if (statusCode === 200 && (chunk.includes(10) || chunks.length === 1)) {
+            const currentText = Buffer.concat(chunks).toString('utf8');
+            const progress = inspectStreamProgress(currentText);
+            if (progress.hasAnswer) {
+              hasAnswer = true;
+            }
+            if (progress.sawDone || progress.sawError) {
+              finishSuccess(res);
+              return;
+            }
+          }
+          armWatchdog();
+        });
+
+        res.on('end', () => {
+          finishSuccess();
+        });
+
+        res.on('error', (err) => {
+          if (hasAnswer && chunks.length > 0) {
+            finishSuccess();
+          } else {
+            finishError(err, req);
+          }
+        });
+      },
+    );
+
+    req.on('error', (err) => {
+      if (hasAnswer && chunks.length > 0) {
+        finishSuccess();
+      } else {
+        finishError(err, req);
+      }
+    });
+
+    req.write(options.body);
+    req.end();
+  });
 }
 
 async function executeSingleTurn(params: {
@@ -1320,16 +1765,15 @@ async function executeSingleTurn(params: {
   if (cachedModels && Date.now() - cachedModels.fetchedAt < RAW_MODELS_CACHE_TTL_MS) {
     models = cachedModels.models;
   } else {
-    try {
-      const statusRes = await batchExecute(ctx, 'otAQ7b', '[]');
-      const parsed = parseModelsFromBatchExec(statusRes.body);
-      if (parsed.models.length > 0) {
-        models = parsed.models;
-        rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
-      }
-    } catch {
-      models = [];
-    }
+    // Warm otAQ7b in background without blocking StreamGenerate (zexadev protocol)
+    void batchExecute(ctx, 'otAQ7b', '[]')
+      .then((statusRes) => {
+        const parsed = parseModelsFromBatchExec(statusRes.body);
+        if (parsed.models.length > 0) {
+          rawModelsCache.set(cacheKey, { fetchedAt: Date.now(), models: parsed.models });
+        }
+      })
+      .catch(() => {});
   }
 
   const {
@@ -1339,7 +1783,7 @@ async function executeSingleTurn(params: {
     thinkingMode: resolvedThinkingMode,
   } = selectTargetModel(
     models,
-    params.requestedModel || 'gemini-2.5-flash',
+    params.requestedModel || 'gemini-3.6-flash',
     params.thinkingMode,
     params.extendedThinking,
   );
@@ -1354,13 +1798,26 @@ async function executeSingleTurn(params: {
 
   let reqFileData: unknown[] | null = null;
   if (params.files.length > 0) {
-    const uploadedUrls = await Promise.all(
+    const uploadedFiles = await Promise.all(
       params.files.map((file) => uploadImageToGemini(ctx, file)),
     );
-    reqFileData = uploadedUrls.map((url, idx) => [[url], params.files[idx].filename]);
+    // Exact browser-captured file tuple shape from zexadev/gemini-web2api-go (gemini.go line 326):
+    // [[[ref, 1, null, mime], filename, null, null, null, null, null, null, [0]], ...]
+    reqFileData = uploadedFiles.map((u) => [
+      [u.ref, 1, null, u.mimeType],
+      u.safeName,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [0],
+    ]);
   }
 
   let cid: string | null = null;
+  const isTemporary = isTemporaryChatEnabled();
 
   try {
     const reqid = ctx.reqId;
@@ -1376,11 +1833,16 @@ async function executeSingleTurn(params: {
     if (ctx.sessionId) genUrl.searchParams.set('f.sid', ctx.sessionId);
 
     const uuidUpper = crypto.randomUUID().toUpperCase();
-    const innerReqList: unknown[] = new Array(81).fill(null);
+    const modelNum = selected ? selected.modelNumber : 1;
+    const thinkWire =
+      resolvedThinkingMode === 'medium' && modelNum === 8 ? 4 : extendedThinking ? 2 : 1;
+
+    // zexadev/gemini-web2api-go (gemini.go line 582): 99-slot inner request array
+    const innerReqList: unknown[] = new Array(99).fill(null);
     innerReqList[0] = [params.prompt, 0, null, reqFileData, null, null, 0];
     innerReqList[1] = [ctx.language];
     innerReqList[2] = DEFAULT_METADATA;
-    innerReqList[6] = [1];
+    innerReqList[6] = [0];
     innerReqList[7] = 1; // STREAMING_FLAG_INDEX
     innerReqList[10] = 1;
     innerReqList[11] = 0;
@@ -1389,36 +1851,82 @@ async function executeSingleTurn(params: {
     innerReqList[27] = 1;
     innerReqList[30] = [4];
     innerReqList[41] = [1];
-    innerReqList[45] = 1; // TEMPORARY_CHAT_FLAG_INDEX
+    if (isTemporary) {
+      innerReqList[45] = 1; // TEMPORARY_CHAT_FLAG_INDEX
+    }
     innerReqList[53] = 0;
     innerReqList[59] = uuidUpper;
     innerReqList[61] = [];
     innerReqList[68] = 1;
-    innerReqList[79] = selected ? selected.modelNumber : 1;
-    innerReqList[80] = extendedThinking ? 2 : 1;
+    innerReqList[79] = modelNum;
+    innerReqList[80] = thinkWire;
+    innerReqList[91] = 0;
+    innerReqList[96] = thinkWire !== 1 ? 1 : 0;
+
+    // Mode 8 (4 Carbon / 4 Argon) anti-hang payload slots (zexadev gemini.go line 608)
+    if (modelNum === 8) {
+      innerReqList[6] = [1];
+      innerReqList[30] = [];
+      innerReqList[49] = 40;
+      innerReqList[68] = 2;
+      innerReqList[83] = 1;
+      innerReqList[91] = 1;
+      innerReqList[96] = 1;
+      innerReqList[98] = 1;
+    }
 
     const modelHeaders = selected
-      ? buildModelHeader(selected, ctx.clientSessionId, extendedThinking)
+      ? buildModelHeader(selected, ctx.clientSessionId, extendedThinking, thinkWire)
       : {};
     const form = new URLSearchParams({
-      at: ctx.accessToken,
       'f.req': JSON.stringify([null, JSON.stringify(innerReqList)]),
+      at: ctx.accessToken,
     }).toString();
 
-    const genRes = await httpsRequestRaw(genUrl.toString(), {
-      method: 'POST',
-      jar: ctx.cookies,
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
-        Origin: 'https://gemini.google.com',
-        Referer: 'https://gemini.google.com/',
-        'X-Same-Domain': '1',
-        'x-goog-ext-525005358-jspb': `["${uuidUpper}",1]`,
-        ...modelHeaders,
-      },
-      body: form,
-      timeoutMs: 90_000,
-    });
+    const reqHeaders: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      Origin: 'https://gemini.google.com',
+      Referer: buildGeminiUrl('/app', ctx.authUser),
+      'X-Same-Domain': '1',
+      'X-Goog-AuthUser': ctx.authUser || '0',
+      'x-goog-ext-525005358-jspb': `["${uuidUpper}",1]`,
+      'Sec-CH-UA': '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
+      'Sec-CH-UA-Mobile': '?0',
+      'Sec-CH-UA-Platform': '"Windows"',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Dest': 'empty',
+      ...modelHeaders,
+    };
+    const sapisidAuth = makeSapisidHash(ctx.cookies);
+    if (sapisidAuth) {
+      reqHeaders.Authorization = sapisidAuth;
+    }
+
+    let genRes: HttpResponseData;
+    try {
+      genRes = await httpsStreamGenerateRaw(genUrl.toString(), {
+        jar: ctx.cookies,
+        headers: reqHeaders,
+        body: form,
+        firstResponseTimeoutMs: 15_000,
+        streamIdleTimeoutMs: 5_000,
+      });
+    } catch (streamErr) {
+      // zexadev CHANGELOG v4.29: Free Google accounts silently hang on paid-only Mode 3 / Mode 8.
+      // Automatically fall back to Gemini 4 Hydrogen (Mode 1) on first-frame timeout.
+      if (
+        streamErr instanceof GeminiWebError &&
+        streamErr.code === 'TIMEOUT' &&
+        (modelNum === 3 || modelNum === 8)
+      ) {
+        return executeSingleTurn({
+          ...params,
+          requestedModel: 'gemini-4-hydrogen',
+        });
+      }
+      throw streamErr;
+    }
 
     if ((genRes.statusCode === 401 || genRes.statusCode === 403) && wasCached && !params.forceFreshSession) {
       sessionCache.delete(cacheKey);
@@ -1496,6 +2004,16 @@ async function executeSingleTurn(params: {
       } catch {
         continue;
       }
+
+      if (partJson && typeof partJson === 'object' && !Array.isArray(partJson)) {
+        const field7 = (partJson as Record<string, unknown>)['7'];
+        if (Array.isArray(field7) && typeof field7[0] === 'string') {
+          const cleaned7 = cleanGeminiResponseText(field7[0]);
+          if (cleaned7) finalText = cleaned7;
+        }
+        continue;
+      }
+
       if (!Array.isArray(partJson)) continue;
 
       const mData = partJson[1];
@@ -1565,8 +2083,9 @@ async function executeSingleTurn(params: {
       rotatedCookies: getRotatedCredentials(ctx, params.credentials),
     };
   } finally {
-    if (cid) {
-      // Fire-and-forget temporary chat deletion so HTTP response returns immediately
+    // When Temporary Chat (inner[45] = 1) is enabled, Gemini Web never saves the turn to history,
+    // so GzXR5e is only needed when GEMINI_TEMPORARY=false.
+    if (cid && !isTemporary) {
       void batchExecute(ctx, 'GzXR5e', JSON.stringify([cid])).catch(() => {});
     }
   }

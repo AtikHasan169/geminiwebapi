@@ -619,13 +619,13 @@ export function PlaygroundView({
   const [path, setPath] = useState('/api/generate');
   const [bodyMode, setBodyMode] = useState<'multipart' | 'json' | 'none'>('multipart');
   const [headers, setHeaders] = useState<HeaderRow[]>(() =>
-    buildPresetConfig('multipart', models[0]?.id || 'gemini-2.5-flash', 'auto', '').headers,
+    buildPresetConfig('multipart', models[0]?.id || 'gemini-3.6-flash', 'auto', '').headers,
   );
 
   // Gateway (/api/generate) fields — defaults to Base64 JSON (application/json), with optional Multipart toggle
   const [generateWireMode, setGenerateWireMode] = useState<'base64-json' | 'multipart-form'>('base64-json');
   const [base64Format, setBase64Format] = useState<'data-uri' | 'raw'>('data-uri');
-  const [selectedModel, setSelectedModel] = useState(() => models[0]?.id || 'gemini-2.5-flash');
+  const [selectedModel, setSelectedModel] = useState(() => models[0]?.id || 'gemini-3.6-flash');
   const [thinkingMode, setThinkingMode] = useState<ThinkingMode>('auto');
   const [jsonMode, setJsonMode] = useState(false);
   const [prompt, setPrompt] = useState(DEFAULT_EXTRACTION_PROMPT);
@@ -668,10 +668,10 @@ export function PlaygroundView({
 
   const applyPreset = useCallback(
     (nextPreset: PresetKey, modelOverride?: string, thinkingOverride?: ThinkingMode) => {
-      const fallbackId = models[0]?.id || 'gemini-2.5-flash';
+      const fallbackId = models[0]?.id || 'gemini-3.6-flash';
       const targetModel =
         modelOverride ||
-        (nextPreset === 'fast-binary' ? 'gemini-2.5-flash' : selectedModel || fallbackId);
+        (nextPreset === 'fast-binary' ? 'gemini-3.5-flash-lite' : selectedModel || fallbackId);
       const targetThinking: ThinkingMode =
         thinkingOverride || (nextPreset === 'fast-binary' ? 'off' : thinkingMode);
       const defaults = getDefaultPromptsForPreset(nextPreset);
@@ -689,7 +689,7 @@ export function PlaygroundView({
       setClientError('');
       if (nextPreset === 'fast-binary') {
         setGenerateWireMode('multipart-form');
-        setSelectedModel(modelOverride || 'gemini-2.5-flash');
+        setSelectedModel(modelOverride || 'gemini-3.5-flash-lite');
         setThinkingMode('off');
         setJsonMode(true);
       } else if (nextPreset === 'multipart') {
@@ -1426,7 +1426,7 @@ export function PlaygroundView({
                           setGenerateWireMode('multipart-form');
                           setPath('/api/generate/fast');
                           setPreset('fast-binary');
-                          setSelectedModel('gemini-2.5-flash');
+                          setSelectedModel('gemini-3.5-flash-lite');
                           setThinkingMode('off');
                         }}
                         className={`rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${

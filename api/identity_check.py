@@ -74,8 +74,8 @@ except ImportError:  # type: ignore[no-redef]
 
 NID_BASE = os.environ.get("NID_BASE_URL", "https://services.nidw.gov.bd").rstrip("/")
 BRN_BASE = os.environ.get("BRN_BASE_URL", "https://everify.bdris.gov.bd").rstrip("/")
-OCR_MODEL = "gemini-2.5-flash"
-OCR_TIMEOUT_S = 30
+OCR_MODEL = os.environ.get("IDENTITY_OCR_MODEL", "gemini-3.5-flash-lite")
+OCR_TIMEOUT_S = 20
 SESSION_TTL = 600  # seconds; blob expiry, also the reuse window
 UPSTREAM_TIMEOUT_S = 30
 
@@ -267,7 +267,7 @@ async def _ocr_captcha(
                     [tmp_path],
                     requested_model=OCR_MODEL,
                     thinking_mode="off",
-                    json_mode=True,
+                    json_mode=False,
                 ),
                 timeout=OCR_TIMEOUT_S,
             )

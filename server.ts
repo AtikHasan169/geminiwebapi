@@ -121,6 +121,11 @@ interface MongoUsageDocument {
 }
 
 const DEFAULT_MODEL_LIMITS: Record<string, ModelLimitRule> = {
+  'gemini-3.6-flash': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-3.5-flash-lite': { rpmLimit: 60, rpdLimit: 1000 },
+  'gemini-4-hydrogen': { rpmLimit: 30, rpdLimit: 500 },
+  'gemini-4-neon': { rpmLimit: 15, rpdLimit: 150 },
+  'gemini-4-carbon': { rpmLimit: 10, rpdLimit: 100 },
   'gemini-2.5-flash': { rpmLimit: 30, rpdLimit: 500 },
   'gemini-2.5-pro': { rpmLimit: 15, rpdLimit: 150 },
   'gemini-2.5-flash-thinking': { rpmLimit: 15, rpdLimit: 200 },
@@ -1886,7 +1891,7 @@ async function createServer() {
       const filesMap = (req.files || {}) as Record<string, Express.Multer.File[]>;
       const uploadedFiles = [...(filesMap.files || []), ...(filesMap.images || [])];
 
-      const defaultModel = 'gemini-2.5-flash';
+      const defaultModel = fastMode ? 'gemini-3.5-flash-lite' : 'gemini-3.6-flash';
       const requestedModel = (
         typeof req.body?.model === 'string' && req.body.model.trim()
           ? req.body.model

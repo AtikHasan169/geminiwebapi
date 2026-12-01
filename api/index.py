@@ -515,7 +515,7 @@ async def _handle_generate_request(request: Request, fast_mode: bool = False):
     temp_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: List[Path] = []
     total_bytes = 0
-    default_model = "gemini-2.5-flash"
+    default_model = "gemini-3.5-flash-lite" if fast_mode else "gemini-3.6-flash"
 
     try:
         if content_type_hdr.startswith("image/") or "application/octet-stream" in content_type_hdr:
