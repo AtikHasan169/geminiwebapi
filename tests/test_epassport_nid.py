@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Offline tests for POST /api/nid/epassport (api/epassport_nid.py).
+"""Offline tests for POST /api/nid/epassport and the admin config
+routes (api/epassport_nid.py).
 
 The portal calls, token exchange and Mongo state load/save are faked
 by monkeypatching the module-level _call / _exchange / _load_state /
@@ -52,6 +53,8 @@ ENV_KEYS = (
     "MONGODB_URI", "MONGO_URI", "MONGODB_URL",
     "EPASSPORT_PHONE", "EPASSPORT_REFRESH_TOKEN",
     "EPASSPORT_STATE_SECRET", "EPASSPORT_CHECK_KEY",
+    "APP_PASSWORD", "ADMIN_PASSWORD", "GATEWAY_PASSWORD",
+    "VITE_APP_PASSWORD",
 )
 
 
@@ -90,16 +93,31 @@ class FakePortal:
 
 
 class FakeCollection:
-    """In-memory Mongo collection with find_one/replace_one."""
+    """In-memory Mongo collection keyed by _id (state + config docs)."""
 
     def __init__(self):
-        self.doc = None
+        self.docs = {}
+
+    @property
+    def doc(self):
+        return self.docs.get("active_session")
+
+    @doc.setter
+    def doc(self, value):
+        if value is None:
+            self.docs.pop("active_session", None)
+        else:
+            self.docs["active_session"] = value
 
     def find_one(self, query):
-        return dict(self.doc) if self.doc else None
+        doc = self.docs.get(query.get("_id"))
+        return dict(doc) if doc else None
 
     def replace_one(self, query, doc, upsert=False):
-        self.doc = dict(doc)
+        self.docs[doc["_id"]] = dict(doc)
+
+    def delete_one(self, query):
+        self.docs.pop(query.get("_id"), None)
 
 
 class EpassportTestBase(unittest.TestCase):
@@ -137,17 +155,33 @@ class EpassportTestBase(unittest.TestCase):
             self.saved_states.append(dict(state))
 
         self.fake_exchange = fake_exchange
-        self._patches = [
-            mock.patch.object(epassport_nid, "_call", fake_call),
-            mock.patch.object(epassport_nid, "_exchange", fake_exchange),
-            mock.patch.object(epassport_nid, "_load_state", fake_load_state),
-            mock.patch.object(epassport_nid, "_save_state", fake_save_state),
-        ]
-        for patcher in self._patches:
+        self._patches = {
+            "call": mock.patch.object(epassport_nid, "_call", fake_call),
+            "exchange": mock.patch.object(epassport_nid, "_exchange", fake_exchange),
+            "load_state": mock.patch.object(
+                epassport_nid, "_load_state", fake_load_state
+            ),
+            "save_state": mock.patch.object(
+                epassport_nid, "_save_state", fake_save_state
+            ),
+            # Env-only effective config; admin/integration tests stop
+            # this patch and use a fake Mongo collection instead.
+            "load_effective_config": mock.patch.object(
+                epassport_nid,
+                "_load_effective_config",
+                lambda: epassport_nid._effective_config(None),
+            ),
+        }
+        for patcher in self._patches.values():
             patcher.start()
 
+    def _stop_patch(self, name):
+        patcher = self._patches.pop(name, None)
+        if patcher is not None:
+            patcher.stop()
+
     def tearDown(self):
-        for patcher in reversed(self._patches):
+        for patcher in reversed(list(self._patches.values())):
             patcher.stop()
         for key, value in self._saved_env.items():
             if value is None:
@@ -376,9 +410,9 @@ class StoredShapeTest(EpassportTestBase):
 
     def setUp(self):
         super().setUp()
-        # Undo the load/save fakes; keep _call/_exchange faked.
-        for patcher in self._patches[2:]:
-            patcher.stop()
+        # Undo the load/save/config fakes; keep _call/_exchange faked.
+        for name in ("load_state", "save_state", "load_effective_config"):
+            self._stop_patch(name)
         self.collection = FakeCollection()
         self._coll_patch = mock.patch.object(
             epassport_nid, "_get_collection", lambda: self.collection
@@ -387,7 +421,6 @@ class StoredShapeTest(EpassportTestBase):
 
     def tearDown(self):
         self._coll_patch.stop()
-        # _patches[2:] already stopped; stopping again is harmless.
         super().tearDown()
 
     def test_plain_shape_round_trip(self):
@@ -477,6 +510,332 @@ class RouteTest(EpassportTestBase):
         )
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(resp.json()["code"], "bad_request")
+
+
+class AdminConfigTest(EpassportTestBase):
+    """Panel config in the fake Mongo collection (real load/save)."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("load_state", "save_state", "load_effective_config"):
+            self._stop_patch(name)
+        self.collection = FakeCollection()
+        self._coll_patch = mock.patch.object(
+            epassport_nid, "_get_collection", lambda: self.collection
+        )
+        self._coll_patch.start()
+
+    def tearDown(self):
+        self._coll_patch.stop()
+        super().tearDown()
+
+    def put_state(self, refresh="old-refresh", expires=None):
+        self.collection.docs["active_session"] = {
+            "_id": "active_session",
+            "state": {
+                "refresh_token": refresh,
+                "access_token": "old-access",
+                "access_expires_at": (
+                    time.time() + 600 if expires is None else expires
+                ),
+            },
+            "updated_at": 1700000000.5,
+        }
+
+    def test_save_panel_config_then_check_uses_it(self):
+        os.environ.pop("EPASSPORT_PHONE", None)
+        os.environ["EPASSPORT_CHECK_KEY"] = "env-key"
+        os.environ["EPASSPORT_REFRESH_TOKEN"] = "env-refresh-token"
+        self.put_state()
+        status, payload = epassport_nid.admin_save(
+            {
+                "refresh_token": "panel-refresh-token",
+                "phone": "01812345678",
+                "check_key": "panel-key",
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["configured"], payload)
+        self.assertEqual(payload["refresh_token_source"], "panel")
+        self.assertEqual(payload["phone"], "01812345678")
+        self.assertEqual(payload["phone_source"], "panel")
+        self.assertEqual(payload["check_key_source"], "panel")
+        # Saving the refresh token cleared the old token state.
+        self.assertNotIn("active_session", self.collection.docs)
+        self.assertIn("config", self.collection.docs)
+
+        # Panel check key wins over the env key.
+        status, _payload = self.check(key="env-key")
+        self.assertEqual(status, 401)
+        status, payload = self.check(key="panel-key")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.exchange_calls, ["panel-refresh-token"])
+        put = next(
+            p for m, path, p in self.portal.calls
+            if m == "PUT" and path.endswith("/personal-information")
+        )
+        self.assertEqual(put["phoneNumber"], "8801812345678")
+        # Rotation persisted into a fresh state document.
+        self.assertIn("active_session", self.collection.docs)
+
+    def test_status_never_contains_secrets(self):
+        status, payload = epassport_nid.admin_save(
+            {
+                "refresh_token": "panel-refresh-token",
+                "phone": FAKE_PHONE,
+                "check_key": "panel-key",
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        for blob in (str(payload), str(epassport_nid.admin_status())):
+            self.assertNotIn("panel-refresh-token", blob)
+            self.assertNotIn("panel-key", blob)
+        self.assertTrue(payload["has_refresh_token"])
+        self.assertTrue(payload["has_check_key"])
+        self.assertIsInstance(payload["config_updated_at"], float)
+
+    def test_reset_clears_config_and_state(self):
+        os.environ.pop("EPASSPORT_PHONE", None)
+        epassport_nid.admin_save(
+            {"refresh_token": "panel-refresh-token", "phone": FAKE_PHONE}
+        )
+        self.put_state()
+        status, payload = epassport_nid.admin_reset()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self.collection.docs, {})
+        self.assertFalse(payload["configured"])
+        self.assertFalse(payload["has_refresh_token"])
+        self.assertEqual(payload["phone"], "")
+        self.assertFalse(payload["token_state_present"])
+        self.assertTrue(payload["mongo_reachable"])
+
+    def test_env_fallback_still_works(self):
+        os.environ["EPASSPORT_CHECK_KEY"] = "env-key"
+        os.environ["EPASSPORT_REFRESH_TOKEN"] = "env-refresh-token"
+        status = epassport_nid.admin_status()
+        self.assertTrue(status["configured"], status)
+        self.assertEqual(status["refresh_token_source"], "env")
+        self.assertEqual(status["phone_source"], "env")
+        self.assertEqual(status["check_key_source"], "env")
+        code, payload = self.check(key="env-key")
+        self.assertEqual(code, 200, payload)
+        self.assertEqual(self.exchange_calls, ["env-refresh-token"])
+
+    def test_post_without_mongo_500(self):
+        os.environ.pop("MONGODB_URI", None)
+        status, payload = epassport_nid.admin_save({"phone": FAKE_PHONE})
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["code"], "not_configured")
+        self.assertIn("MONGODB_URI", payload["error"])
+        status, payload = epassport_nid.admin_reset()
+        self.assertEqual(status, 500)
+        self.assertEqual(payload["code"], "not_configured")
+        status = epassport_nid.admin_status()
+        self.assertFalse(status["configured"])
+        self.assertFalse(status["mongo_configured"])
+        self.assertIsNone(status["mongo_reachable"])
+        self.assertEqual(status["phone"], FAKE_PHONE)
+        self.assertEqual(status["phone_source"], "env")
+
+    def test_saving_refresh_token_clears_old_state(self):
+        self.put_state()
+        # Phone-only save leaves the state alone.
+        status, _payload = epassport_nid.admin_save({"phone": "01812345678"})
+        self.assertEqual(status, 200)
+        self.assertIn("active_session", self.collection.docs)
+        # New refresh token clears it.
+        status, _payload = epassport_nid.admin_save(
+            {"refresh_token": "new-refresh-token"}
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("active_session", self.collection.docs)
+        # Clearing the refresh token clears it too.
+        self.put_state()
+        status, payload = epassport_nid.admin_save({"refresh_token": ""})
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn("active_session", self.collection.docs)
+        self.assertFalse(payload["has_refresh_token"])
+
+    def test_validation_omitted_unchanged_and_clear(self):
+        epassport_nid.admin_save(
+            {
+                "refresh_token": "panel-refresh-token",
+                "phone": FAKE_PHONE,
+                "check_key": "panel-key",
+            }
+        )
+        status, _payload = epassport_nid.admin_save({"check_key": ""})
+        self.assertEqual(status, 200)
+        config, _updated = epassport_nid._load_panel_config()
+        self.assertEqual(config["refresh_token"], "panel-refresh-token")
+        self.assertEqual(config["phone"], FAKE_PHONE)
+        self.assertEqual(config["check_key"], "")
+        for body in (
+            {"refresh_token": "short"},
+            {"refresh_token": "has space token"},
+            {"refresh_token": 12345678},
+            {"phone": "12345"},
+            {"phone": "abcdefghij"},
+            {"phone": "+44 20 7946 0958"},
+            {"check_key": "x" * 201},
+        ):
+            status, payload = epassport_nid.admin_save(body)
+            self.assertEqual(status, 400, body)
+            self.assertEqual(payload["code"], "bad_request")
+
+    def test_encrypted_config_shape_and_undecryptable(self):
+        os.environ["EPASSPORT_STATE_SECRET"] = "state-secret"
+        status, payload = epassport_nid.admin_save(
+            {
+                "refresh_token": "panel-refresh-token",
+                "phone": FAKE_PHONE,
+                "check_key": "panel-key",
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["encryption_on"])
+        doc = self.collection.docs["config"]
+        self.assertIn("blob", doc)
+        self.assertNotIn("config", doc)
+        self.assertNotIn("panel-refresh-token", str(doc))
+        self.assertNotIn("panel-key", str(doc))
+        config, _updated = epassport_nid._load_panel_config()
+        self.assertEqual(config["refresh_token"], "panel-refresh-token")
+
+        os.environ.pop("EPASSPORT_STATE_SECRET", None)
+        status = epassport_nid.admin_status()
+        self.assertFalse(status["configured"])
+        self.assertTrue(status["mongo_reachable"])
+        self.assertIn("error", status)
+        code, payload = self.check(key="panel-key")
+        self.assertEqual(code, 500)
+        self.assertEqual(payload["code"], "not_configured")
+        self.assertEqual(self.portal.calls, [])
+        # Reset still works on an undecryptable config.
+        code, _payload = epassport_nid.admin_reset()
+        self.assertEqual(code, 200)
+        self.assertEqual(self.collection.docs, {})
+
+    def test_mongo_unreachable_status_and_check_502(self):
+        class BrokenCollection:
+            def find_one(self, query):
+                raise RuntimeError("down")
+
+        self._coll_patch.stop()
+        self._coll_patch = mock.patch.object(
+            epassport_nid, "_get_collection", lambda: BrokenCollection()
+        )
+        self._coll_patch.start()
+        os.environ["EPASSPORT_CHECK_KEY"] = "env-key"
+        status = epassport_nid.admin_status()
+        self.assertFalse(status["configured"])
+        self.assertTrue(status["mongo_configured"])
+        self.assertFalse(status["mongo_reachable"])
+        self.assertEqual(status["phone"], FAKE_PHONE)
+        # No silent gate bypass: 502 whether or not a key is sent.
+        for key in ("env-key", "wrong", None):
+            code, payload = self.check(key=key)
+            self.assertEqual(code, 502, key)
+            self.assertEqual(payload["code"], "upstream_error")
+        self.assertEqual(self.portal.calls, [])
+
+    def test_state_source_in_status(self):
+        expires = time.time() + 600
+        self.put_state(expires=expires)
+        status = epassport_nid.admin_status()
+        self.assertTrue(status["configured"], status)
+        self.assertTrue(status["has_refresh_token"])
+        self.assertEqual(status["refresh_token_source"], "state")
+        self.assertTrue(status["token_state_present"])
+        self.assertEqual(status["token_state_updated_at"], 1700000000.5)
+        self.assertEqual(status["access_expires_at"], expires)
+        self.assertIsNone(status["config_updated_at"])
+        self.assertFalse(status["has_check_key"])
+        self.assertIsNone(status["check_key_source"])
+
+
+class AdminRouteTest(EpassportTestBase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("IDENTITY_SESSION_SECRET", "test-identity-secret")
+        from api.index import app
+        from fastapi.testclient import TestClient
+
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        super().setUp()
+        for name in ("load_state", "save_state", "load_effective_config"):
+            self._stop_patch(name)
+        self.collection = FakeCollection()
+        self._coll_patch = mock.patch.object(
+            epassport_nid, "_get_collection", lambda: self.collection
+        )
+        self._coll_patch.start()
+
+    def tearDown(self):
+        self._coll_patch.stop()
+        super().tearDown()
+
+    def auth_headers(self):
+        return {"Authorization": "Bearer admin-pass"}
+
+    def test_admin_auth_required_and_no_secret_leak(self):
+        os.environ["APP_PASSWORD"] = "admin-pass"
+        self.assertEqual(self.client.get("/api/admin/epassport").status_code, 401)
+        self.assertEqual(
+            self.client.post(
+                "/api/admin/epassport", json={"phone": FAKE_PHONE}
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/api/admin/epassport/reset").status_code, 401
+        )
+        resp = self.client.post(
+            "/api/admin/epassport",
+            json={
+                "refresh_token": "panel-refresh-token",
+                "phone": FAKE_PHONE,
+                "check_key": "panel-key",
+            },
+            headers=self.auth_headers(),
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        resp = self.client.get(
+            "/api/admin/epassport", headers=self.auth_headers()
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertNotIn("panel-refresh-token", resp.text)
+        self.assertNotIn("panel-key", resp.text)
+        self.assertTrue(resp.json()["configured"])
+
+    def test_admin_post_without_mongo_route_500(self):
+        os.environ["APP_PASSWORD"] = "admin-pass"
+        os.environ.pop("MONGODB_URI", None)
+        resp = self.client.post(
+            "/api/admin/epassport",
+            json={"phone": FAKE_PHONE},
+            headers=self.auth_headers(),
+        )
+        self.assertEqual(resp.status_code, 500, resp.text)
+        self.assertEqual(resp.json()["code"], "not_configured")
+        resp = self.client.get(
+            "/api/admin/epassport", headers=self.auth_headers()
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertFalse(resp.json()["mongo_configured"])
+
+    def test_admin_validation_route_400(self):
+        os.environ["APP_PASSWORD"] = "admin-pass"
+        resp = self.client.post(
+            "/api/admin/epassport",
+            json={"phone": "12345"},
+            headers=self.auth_headers(),
+        )
+        self.assertEqual(resp.status_code, 400, resp.text)
+        self.assertEqual(resp.json()["code"], "bad_request")
+        self.assertIn("error", resp.json())
 
 
 if __name__ == "__main__":

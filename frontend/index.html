@@ -145,6 +145,39 @@
         <section class="card">
           <div class="card-header">
             <div>
+              <h2>e-Passport NID</h2>
+              <p class="muted">Refresh token, phone and check key for <code class="mono">POST /api/nid/epassport</code>, stored in MongoDB and shared with the other gateway project. Saved secrets are never shown again.</p>
+            </div>
+            <span id="epassport-status-text" class="meta-text mono">Checking...</span>
+          </div>
+
+          <div id="epassport-warning" class="alert-error hidden"></div>
+
+          <form id="epassport-form" class="form-stack">
+            <div>
+              <label for="epassport-refresh-token">Refresh Token</label>
+              <input id="epassport-refresh-token" type="password" autocomplete="off" placeholder="Not saved" />
+            </div>
+            <div>
+              <label for="epassport-phone">Phone</label>
+              <input id="epassport-phone" type="text" inputmode="tel" class="mono" placeholder="01..." />
+            </div>
+            <div>
+              <label for="epassport-check-key">Check Key (Optional)</label>
+              <input id="epassport-check-key" type="password" autocomplete="off" placeholder="Not saved" />
+            </div>
+            <p id="epassport-note" class="muted">Leave the refresh token or check key blank to keep the saved value; Reset clears all e-Passport config and token state.</p>
+            <div id="epassport-feedback" class="hidden"></div>
+            <div style="display: flex; gap: 0.5rem;">
+              <button type="submit" id="epassport-save-btn" class="btn-primary">Save e-Passport Config</button>
+              <button type="button" id="epassport-reset-btn" class="btn-secondary">Reset</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
               <h2>External Script Usage (All 4 Protocols)</h2>
               <p class="muted">Supports <code class="mono">/api/generate</code>, OpenAI <code class="mono">/v1/chat/completions</code>, Claude <code class="mono">/v1/messages</code>, and Gemini Native <code class="mono">/v1beta/models</code>.</p>
             </div>

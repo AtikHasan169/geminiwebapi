@@ -25,10 +25,20 @@ gateway project, so both projects can share one session document:
 
 updated_at and access_expires_at are epoch seconds (float). The
 Mongo URI/DB resolution reuses api.cookie_store's helpers so both
-gateway projects land in the same DB. EPASSPORT_REFRESH_TOKEN is only
-the seed, used when Mongo has no usable refresh token (or the stored
-one stops working); the rotated token is persisted to Mongo before
-the new access token is used.
+gateway projects land in the same DB.
+
+Admin-panel configuration lives in the same collection under _id
+"config", in the same shared plain/encrypted shapes (plain:
+{_id, config: {refresh_token, phone, check_key}, updated_at};
+encrypted: {_id, blob, updated_at} with the config object as the
+plaintext). Per check the config is read fresh: a non-empty panel
+field wins, otherwise the EPASSPORT_REFRESH_TOKEN / EPASSPORT_PHONE /
+EPASSPORT_CHECK_KEY env value is the fallback. The effective refresh
+token is only the seed, used when Mongo has no usable refresh token
+(or the stored one stops working); the rotated token is persisted to
+Mongo before the new access token is used. Saving or clearing the
+panel refresh token deletes the token-state document so the new
+chain takes over.
 
 Checks are serialized with a threading.Lock around the whole sync
 core: the flow deletes ALL existing drafts first, so two concurrent
@@ -75,6 +85,8 @@ USER_AGENT = (
 UPSTREAM_TIMEOUT_S = 30
 _MONGO_COLLECTION = "epassport_session"
 _MONGO_DOC_ID = "active_session"
+_MONGO_CONFIG_ID = "config"
+_CONFIG_FIELDS = ("refresh_token", "phone", "check_key")
 
 _LOCK = threading.Lock()
 
@@ -222,19 +234,19 @@ def _normalize_state(state: Any) -> Dict[str, Any]:
     }
 
 
-def _encrypt_state(state: Dict[str, Any], secret: str) -> str:
+def _encrypt_json(obj: Dict[str, Any], secret: str) -> str:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
         raise _NotConfigured("cryptography package is not installed")
     key = hashlib.sha256(secret.encode("utf-8")).digest()
     iv = os.urandom(12)
-    sealed = AESGCM(key).encrypt(iv, json.dumps(state).encode("utf-8"), None)
+    sealed = AESGCM(key).encrypt(iv, json.dumps(obj).encode("utf-8"), None)
     ciphertext, tag = sealed[:-16], sealed[-16:]
     return base64.b64encode(iv + tag + ciphertext).decode("ascii")
 
 
-def _decrypt_state(blob: str, secret: str) -> Dict[str, Any]:
+def _decrypt_json(blob: str, secret: str, error_message: str) -> Any:
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
@@ -247,27 +259,64 @@ def _decrypt_state(blob: str, secret: str) -> Dict[str, Any]:
         plaintext = AESGCM(hashlib.sha256(secret.encode("utf-8")).digest()).decrypt(
             iv, ciphertext + tag, None
         )
-        return _normalize_state(json.loads(plaintext.decode("utf-8")))
+        return json.loads(plaintext.decode("utf-8"))
     except _NotConfigured:
         raise
     except Exception:
         # Wrong secret or corrupted blob: a configuration problem, and
         # the error must not echo any token material.
-        raise _NotConfigured("stored e-Passport session cannot be decrypted")
+        raise _NotConfigured(error_message)
 
 
-def _load_state() -> Dict[str, Any]:
-    """Read the token state from Mongo -> normalized state dict ({} if none).
+def _encrypt_state(state: Dict[str, Any], secret: str) -> str:
+    return _encrypt_json(state, secret)
 
-    Raises _NotConfigured for an encrypted blob without the secret,
-    _UpstreamError when Mongo is unreachable. A plain state document
-    is readable regardless of the secret (the next save encrypts).
-    """
-    coll = _get_collection()
+
+def _decrypt_state(blob: str, secret: str) -> Dict[str, Any]:
+    return _normalize_state(
+        _decrypt_json(blob, secret, "stored e-Passport session cannot be decrypted")
+    )
+
+
+def _normalize_config(config: Any) -> Dict[str, str]:
+    if not isinstance(config, dict):
+        return {field: "" for field in _CONFIG_FIELDS}
+    return {
+        field: str(config.get(field) or "").strip() for field in _CONFIG_FIELDS
+    }
+
+
+def _decrypt_config(blob: str, secret: str) -> Dict[str, str]:
+    return _normalize_config(
+        _decrypt_json(blob, secret, "stored e-Passport config cannot be decrypted")
+    )
+
+
+def _doc_updated_at(doc: Any) -> Optional[float]:
+    if not isinstance(doc, dict):
+        return None
     try:
-        doc = coll.find_one({"_id": _MONGO_DOC_ID})
+        value = float(doc.get("updated_at"))
+    except (TypeError, ValueError):
+        return None
+    return value
+
+
+def _find_doc(coll: Any, doc_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        doc = coll.find_one({"_id": doc_id})
     except Exception:
         raise _UpstreamError("token store unreachable")
+    return doc if isinstance(doc, dict) else None
+
+
+def _decode_state_doc(doc: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """State dict from a stored document ({} if none).
+
+    Raises _NotConfigured for an encrypted blob without/with a wrong
+    secret. A plain state document is readable regardless of the
+    secret (the next save encrypts).
+    """
     if not isinstance(doc, dict):
         return {}
     blob = doc.get("blob")
@@ -281,27 +330,118 @@ def _load_state() -> Dict[str, Any]:
     return _normalize_state(doc.get("state"))
 
 
-def _save_state(state: Dict[str, Any]) -> None:
-    """Replace the whole session document (no leftover state/blob field)."""
+def _decode_config_doc(doc: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Panel config from a stored document (all-empty if none).
+
+    Same blob rules as the state document.
+    """
+    if not isinstance(doc, dict):
+        return _normalize_config(None)
+    blob = doc.get("blob")
+    if isinstance(blob, str) and blob.strip():
+        secret = _env("EPASSPORT_STATE_SECRET")
+        if not secret:
+            raise _NotConfigured(
+                "e-Passport check not configured (EPASSPORT_STATE_SECRET)"
+            )
+        return _decrypt_config(blob.strip(), secret)
+    return _normalize_config(doc.get("config"))
+
+
+def _load_state() -> Dict[str, Any]:
+    """Read the token state from Mongo -> normalized state dict ({} if none)."""
+    return _decode_state_doc(_find_doc(_get_collection(), _MONGO_DOC_ID))
+
+
+def _load_panel_config() -> Tuple[Dict[str, str], Optional[float]]:
+    """Read the panel config from Mongo -> (config, updated_at | None)."""
+    doc = _find_doc(_get_collection(), _MONGO_CONFIG_ID)
+    return _decode_config_doc(doc), _doc_updated_at(doc)
+
+
+def _save_doc(doc_id: str, plain_field: str, obj: Dict[str, Any]) -> None:
+    """Replace a whole document (no leftover plain/blob field)."""
     secret = _env("EPASSPORT_STATE_SECRET")
-    doc: Dict[str, Any] = {"_id": _MONGO_DOC_ID, "updated_at": time.time()}
+    doc: Dict[str, Any] = {"_id": doc_id, "updated_at": time.time()}
     if secret:
-        doc["blob"] = _encrypt_state(state, secret)
+        doc["blob"] = _encrypt_json(obj, secret)
     else:
-        doc["state"] = state
+        doc[plain_field] = obj
     coll = _get_collection()
     try:
-        coll.replace_one({"_id": _MONGO_DOC_ID}, doc, upsert=True)
+        coll.replace_one({"_id": doc_id}, doc, upsert=True)
     except Exception:
         raise _UpstreamError("token store unreachable")
 
 
-def _fresh_access_token(state: Dict[str, Any]) -> str:
+def _save_state(state: Dict[str, Any]) -> None:
+    _save_doc(_MONGO_DOC_ID, "state", state)
+
+
+def _save_config(config: Dict[str, str]) -> None:
+    _save_doc(_MONGO_CONFIG_ID, "config", _normalize_config(config))
+
+
+def _delete_doc(doc_id: str) -> None:
+    coll = _get_collection()
+    try:
+        coll.delete_one({"_id": doc_id})
+    except Exception:
+        raise _UpstreamError("token store unreachable")
+
+
+def _env_config() -> Dict[str, str]:
+    return {
+        "refresh_token": _env("EPASSPORT_REFRESH_TOKEN"),
+        "phone": _env("EPASSPORT_PHONE"),
+        "check_key": _env("EPASSPORT_CHECK_KEY"),
+    }
+
+
+def _effective_config(panel_config: Any) -> Dict[str, Any]:
+    """Panel value wins per field, env is the fallback.
+
+    Returns the three effective values plus a *_source of
+    "panel" / "env" / None per field.
+    """
+    panel = _normalize_config(panel_config)
+    env = _env_config()
+    effective: Dict[str, Any] = {}
+    for field in _CONFIG_FIELDS:
+        if panel[field]:
+            effective[field] = panel[field]
+            effective[field + "_source"] = "panel"
+        elif env[field]:
+            effective[field] = env[field]
+            effective[field + "_source"] = "env"
+        else:
+            effective[field] = ""
+            effective[field + "_source"] = None
+    return effective
+
+
+def _load_effective_config() -> Dict[str, Any]:
+    """Effective config read fresh (panel over env).
+
+    With no Mongo URI this is env-only. With a URI, a config load
+    failure propagates (_UpstreamError / _NotConfigured) so the check
+    never silently bypasses a panel check key it could not read.
+    """
+    if not cookie_store.get_mongo_uri():
+        return _effective_config(None)
+    panel_config, _updated_at = _load_panel_config()
+    return _effective_config(panel_config)
+
+
+def _fresh_access_token(
+    state: Dict[str, Any], seed: Optional[str] = None
+) -> str:
     """Reuse a still-valid access token, else refresh + persist rotation.
 
     The rotated refresh token is saved to Mongo BEFORE the new access
-    token is used. If the stored refresh token fails and the env seed
-    exists and differs, retry once with the seed.
+    token is used. The state refresh token is the first candidate; if
+    it fails and the effective seed (panel over env) exists and
+    differs, retry once with the seed.
     """
     access_token = state.get("access_token") or ""
     try:
@@ -312,11 +452,12 @@ def _fresh_access_token(state: Dict[str, Any]) -> str:
         return access_token
 
     stored_refresh = state.get("refresh_token") or ""
-    seed = _env("EPASSPORT_REFRESH_TOKEN")
+    if seed is None:
+        seed = _env("EPASSPORT_REFRESH_TOKEN")
     candidate = stored_refresh or seed
     if not candidate:
         raise _NotConfigured(
-            "e-Passport check not configured (EPASSPORT_REFRESH_TOKEN seed)"
+            "e-Passport check not configured (refresh token)"
         )
     access_token, new_refresh, expires_in, _status = _exchange(candidate)
     if not access_token and seed and seed != candidate:
@@ -513,8 +654,21 @@ def _run_check(token: str, nid: str, dob_iso: str, phone: str) -> Tuple[int, Dic
 
 def _check_sync(body: Any, check_key: Optional[str]) -> Tuple[int, Dict[str, Any]]:
     with _LOCK:
+        mongo_configured = bool(cookie_store.get_mongo_uri())
+        # Effective config first, read fresh: panel field wins, env is
+        # the fallback. When Mongo is configured but the config cannot
+        # be read, fail before the check (502 unreachable / 500
+        # undecryptable) instead of silently bypassing a panel check
+        # key. With no Mongo URI the config is env-only, as before.
+        try:
+            effective = _load_effective_config()
+        except _NotConfigured as exc:
+            return _error(500, str(exc), "not_configured")
+        except _UpstreamError as exc:
+            return _error(502, str(exc), "upstream_error")
+
         # Gate first, then validation, then configuration.
-        gate = _env("EPASSPORT_CHECK_KEY")
+        gate = effective["check_key"]
         if gate and not hmac.compare_digest(str(check_key or ""), gate):
             return _error(401, "unauthorized", "unauthorized")
 
@@ -523,29 +677,204 @@ def _check_sync(body: Any, check_key: Optional[str]) -> Tuple[int, Dict[str, Any
             return validated  # type: ignore[return-value]
         nid, dob_iso = validated  # type: ignore[misc]
 
-        if not cookie_store.get_mongo_uri():
+        if not mongo_configured:
             return _error(
                 500,
                 "e-Passport check not configured (MONGODB_URI)",
                 "not_configured",
             )
-        phone = _env("EPASSPORT_PHONE")
+        phone = effective["phone"]
         if not phone or not _normalize_phone(phone):
             return _error(
                 500,
-                "e-Passport check not configured (EPASSPORT_PHONE)",
+                "e-Passport check not configured (phone)",
                 "not_configured",
             )
 
         try:
             state = _load_state()
-            token = _fresh_access_token(state)
+            token = _fresh_access_token(state, effective["refresh_token"])
         except _NotConfigured as exc:
             return _error(500, str(exc), "not_configured")
         except _UpstreamError as exc:
             return _error(502, str(exc), "upstream_error")
 
         return _run_check(token, nid, dob_iso, phone)
+
+
+# ---------------------------------------------------------------------------
+# Admin-panel configuration (status / save / reset)
+# ---------------------------------------------------------------------------
+
+_MONGO_REQUIRED_MESSAGE = (
+    "e-Passport admin config not configured: MONGODB_URI must be set "
+    "in Railway (same value in both gateway projects)"
+)
+
+
+def _admin_status() -> Dict[str, Any]:
+    """Status dict for the admin panel; never contains secret values.
+
+    Read-only and lock-free (document replaces are atomic); save and
+    reset below hold _LOCK and reuse this for their reply. Mongo
+    unreachable or an undecryptable blob is reported in the dict, not
+    raised, so the panel can show it.
+    """
+    mongo_configured = bool(cookie_store.get_mongo_uri())
+    panel_config = _normalize_config(None)
+    config_updated_at: Optional[float] = None
+    token_state_present = False
+    token_state_updated_at: Optional[float] = None
+    access_expires_at: Optional[float] = None
+    state_has_refresh = False
+    mongo_reachable: Optional[bool] = None
+    error: Optional[str] = None
+
+    if mongo_configured:
+        try:
+            coll = _get_collection()
+            config_doc = _find_doc(coll, _MONGO_CONFIG_ID)
+            state_doc = _find_doc(coll, _MONGO_DOC_ID)
+            mongo_reachable = True
+        except _UpstreamError:
+            mongo_reachable = False
+            config_doc = state_doc = None
+        if mongo_reachable:
+            config_updated_at = _doc_updated_at(config_doc)
+            token_state_present = state_doc is not None
+            token_state_updated_at = _doc_updated_at(state_doc)
+            try:
+                panel_config = _decode_config_doc(config_doc)
+            except _NotConfigured as exc:
+                error = str(exc)
+            try:
+                state = _decode_state_doc(state_doc)
+                state_has_refresh = bool(state.get("refresh_token"))
+                expires = float(state.get("access_expires_at") or 0)
+                access_expires_at = expires if expires > 0 else None
+            except _NotConfigured as exc:
+                if error is None:
+                    error = str(exc)
+
+    effective = _effective_config(panel_config)
+    refresh_source = effective["refresh_token_source"]
+    if refresh_source is None and state_has_refresh:
+        refresh_source = "state"
+    has_refresh_token = bool(effective["refresh_token"]) or state_has_refresh
+    phone = effective["phone"]
+    configured = bool(
+        mongo_configured
+        and mongo_reachable
+        and error is None
+        and has_refresh_token
+        and _normalize_phone(phone).startswith("880")
+    )
+    status: Dict[str, Any] = {
+        "ok": True,
+        "configured": configured,
+        "mongo_configured": mongo_configured,
+        "mongo_reachable": mongo_reachable,
+        "encryption_on": bool(_env("EPASSPORT_STATE_SECRET")),
+        "has_refresh_token": has_refresh_token,
+        "refresh_token_source": refresh_source,
+        "phone": phone,
+        "phone_source": effective["phone_source"],
+        "has_check_key": bool(effective["check_key"]),
+        "check_key_source": effective["check_key_source"],
+        "token_state_present": token_state_present,
+        "token_state_updated_at": token_state_updated_at,
+        "access_expires_at": access_expires_at,
+        "config_updated_at": config_updated_at,
+    }
+    if error is not None:
+        status["error"] = error
+    return status
+
+
+def admin_status() -> Dict[str, Any]:
+    """GET /api/admin/epassport logic; returns the status dict."""
+    return _admin_status()
+
+
+def _validate_admin_field(field: str, value: str) -> Optional[str]:
+    """Validation error message for a non-empty field value, or None."""
+    if field == "refresh_token":
+        if len(value) < 8 or re.search(r"\s", value):
+            return "refresh_token must be at least 8 characters with no whitespace"
+    elif field == "phone":
+        digits = re.sub(r"\D", "", value)
+        if (
+            not re.fullmatch(r"\+?[\d\s-]+", value)
+            or not 10 <= len(digits) <= 15
+            or not _normalize_phone(value).startswith("880")
+        ):
+            return "phone must be a Bangladeshi mobile number (01... or 8801...)"
+    elif field == "check_key":
+        if len(value) > 200:
+            return "check_key must be at most 200 characters"
+    return None
+
+
+def admin_save(body: Any) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/admin/epassport logic; returns (status, payload).
+
+    Omitted field = unchanged, empty string/null = clear, non-empty =
+    set. Saving or clearing refresh_token deletes the token-state
+    document so the new chain takes over.
+    """
+    with _LOCK:
+        if not cookie_store.get_mongo_uri():
+            return _error(500, _MONGO_REQUIRED_MESSAGE, "not_configured")
+        if not isinstance(body, dict):
+            return _error(400, "invalid JSON body", "bad_request")
+
+        updates: Dict[str, str] = {}
+        for field in _CONFIG_FIELDS:
+            if field not in body:
+                continue
+            raw = body[field]
+            if raw is None:
+                updates[field] = ""
+                continue
+            if not isinstance(raw, str):
+                return _error(400, field + " must be a string", "bad_request")
+            value = raw.strip()
+            if not value:
+                updates[field] = ""
+                continue
+            problem = _validate_admin_field(field, value)
+            if problem:
+                return _error(400, problem, "bad_request")
+            updates[field] = value
+
+        try:
+            panel_config, _updated_at = _load_panel_config()
+            panel_config.update(updates)
+            _save_config(panel_config)
+            if "refresh_token" in updates:
+                _delete_doc(_MONGO_DOC_ID)
+        except _NotConfigured as exc:
+            return _error(500, str(exc), "not_configured")
+        except _UpstreamError as exc:
+            return _error(502, str(exc), "upstream_error")
+        return (200, _admin_status())
+
+
+def admin_reset() -> Tuple[int, Dict[str, Any]]:
+    """POST /api/admin/epassport/reset logic; returns (status, payload).
+
+    Deletes the config and token-state documents (works even when a
+    stored blob cannot be decrypted).
+    """
+    with _LOCK:
+        if not cookie_store.get_mongo_uri():
+            return _error(500, _MONGO_REQUIRED_MESSAGE, "not_configured")
+        try:
+            _delete_doc(_MONGO_CONFIG_ID)
+            _delete_doc(_MONGO_DOC_ID)
+        except _UpstreamError as exc:
+            return _error(502, str(exc), "upstream_error")
+        return (200, _admin_status())
 
 
 async def epassport_check(

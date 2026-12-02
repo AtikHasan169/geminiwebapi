@@ -254,15 +254,17 @@ Copy `.env.example` to `.env` for local runs or configure these variables in you
 
 Checks an NID + date of birth through the e-Passport portal (`api/epassport_nid.py`): it deletes any existing portal drafts, creates a fresh draft, saves the birth date, runs the portal's NID check, deletes the draft, and answers `{ok, result: {status, fullName, fatherFullName, motherFullName, dateOfBirth, placeOfBirth}}` (`ok: true` only when the portal answers `PASSED`). Request body: `{"nid": "...", "dob": "DD/MM/YYYY"}` (also `DD-MM-YYYY`, `YYYY-MM-DD`, or `day`/`month`/`year` fields).
 
+Set the refresh token, phone and optional check key in the admin panel (**e-Passport NID** section); they are stored in MongoDB (collection `epassport_session`, document `_id: "config"`, next to the token session) and shared by both gateway projects. A non-empty panel field wins; the env vars below are only fallbacks for empty panel fields. Saving a new refresh token in the panel deletes the stored token session so the new chain takes over.
+
 | Variable | Required | Description |
 | :--- | :--- | :--- |
-| `MONGODB_URI` | Yes | Stores the e-Passport token session (collection `epassport_session`); the rotated refresh token is persisted here |
-| `EPASSPORT_REFRESH_TOKEN` | Seed | Initial refresh token, used only when MongoDB has no usable one (or the stored one stops working) |
-| `EPASSPORT_PHONE` | Yes | Mobile number saved in the check draft |
-| `EPASSPORT_STATE_SECRET` | Optional | Encrypts the stored token session at rest (AES-256-GCM) |
-| `EPASSPORT_CHECK_KEY` | Optional | When set, callers must send a matching `x-epassport-key` header |
+| `MONGODB_URI` | Yes | Stores the e-Passport config and token session (collection `epassport_session`); the rotated refresh token is persisted here. The URI itself cannot be stored in Mongo, so it stays in Railway |
+| `EPASSPORT_STATE_SECRET` | Optional | Encrypts the stored config and token session at rest (AES-256-GCM). Without it they are plain in your own MongoDB |
+| `EPASSPORT_REFRESH_TOKEN` | Fallback | Seed refresh token, used only when the panel field is empty and MongoDB has no usable one (or the stored one stops working) |
+| `EPASSPORT_PHONE` | Fallback | Mobile number saved in the check draft, used only when the panel field is empty |
+| `EPASSPORT_CHECK_KEY` | Fallback | When set (panel or env), callers must send a matching `x-epassport-key` header |
 
-Use the **same `MONGODB_URI` and `EPASSPORT_STATE_SECRET` in both gateway projects** so they share one e-Passport session document instead of rotating each other's refresh token away.
+Use the **same `MONGODB_URI` in both gateway projects** (and the same `EPASSPORT_STATE_SECRET` if you set one) so they share one e-Passport config and session document instead of rotating each other's refresh token away. In Railway that is the only e-Passport setup needed; everything else comes from the admin panel.
 
 ---
 

@@ -76,6 +76,15 @@ Rules:
     psidtsInput: document.getElementById("psidts-input"),
     authUserInput: document.getElementById("auth-user-input"),
     cookieFeedback: document.getElementById("cookie-feedback"),
+    epassportStatusText: document.getElementById("epassport-status-text"),
+    epassportWarning: document.getElementById("epassport-warning"),
+    epassportForm: document.getElementById("epassport-form"),
+    epassportRefreshToken: document.getElementById("epassport-refresh-token"),
+    epassportPhone: document.getElementById("epassport-phone"),
+    epassportCheckKey: document.getElementById("epassport-check-key"),
+    epassportNote: document.getElementById("epassport-note"),
+    epassportFeedback: document.getElementById("epassport-feedback"),
+    epassportResetBtn: document.getElementById("epassport-reset-btn"),
     snippetPre: document.getElementById("snippet-pre"),
     copySnippetBtn: document.getElementById("copy-snippet-btn"),
   };
@@ -208,6 +217,7 @@ Rules:
         els.loginGate.classList.add("hidden");
         els.adminShell.classList.remove("hidden");
         refreshCookieStatus();
+        refreshEpassportStatus();
       }
     }
   }
@@ -235,6 +245,60 @@ Rules:
         data.fingerprint ? `#${data.fingerprint}` : null,
       ].filter(Boolean);
       els.cookieStatusText.textContent = parts.join(" · ");
+    }
+  }
+
+  function renderEpassportStatus(data) {
+    const parts = [
+      data.configured ? "Configured" : "Not configured",
+      data.has_refresh_token
+        ? `token: ${data.refresh_token_source || "saved"}`
+        : "token: not saved",
+      data.has_check_key ? "check key: set" : "check key: not set",
+      data.encryption_on ? "encryption on" : "encryption off",
+    ];
+    els.epassportStatusText.textContent = parts.join(" · ");
+    els.epassportPhone.value = data.phone || "";
+    els.epassportRefreshToken.placeholder = data.has_refresh_token
+      ? `Saved (${data.refresh_token_source || "saved"}) — leave blank to keep`
+      : "Not saved";
+    els.epassportCheckKey.placeholder = data.has_check_key
+      ? `Saved (${data.check_key_source || "saved"}) — leave blank to keep`
+      : "Not saved";
+    els.epassportNote.textContent =
+      (data.encryption_on
+        ? "Encryption on (EPASSPORT_STATE_SECRET): stored config and token state are encrypted at rest. "
+        : "Encryption off: without EPASSPORT_STATE_SECRET (same value in both projects) stored config and token state are plain in your MongoDB. ") +
+      "Leave the refresh token or check key blank to keep the saved value; Reset clears all e-Passport config and token state.";
+    let warning = "";
+    if (!data.mongo_configured) {
+      warning =
+        "MONGODB_URI is not set. Set the same MONGODB_URI in Railway in both gateway projects, then save the e-Passport config here.";
+    } else if (data.mongo_reachable === false) {
+      warning = "MongoDB is unreachable, so e-Passport config cannot be loaded or saved right now.";
+    } else if (data.error) {
+      warning = data.error;
+    }
+    els.epassportWarning.textContent = warning;
+    els.epassportWarning.classList.toggle("hidden", !warning);
+  }
+
+  async function refreshEpassportStatus() {
+    try {
+      const res = await fetch("/api/admin/epassport", { headers: adminHeaders() });
+      if (res.status === 401) {
+        state.adminToken = null;
+        state.authenticated = false;
+        renderView();
+        return;
+      }
+      if (!res.ok) {
+        els.epassportStatusText.textContent = "Unavailable";
+        return;
+      }
+      renderEpassportStatus(await res.json());
+    } catch {
+      els.epassportStatusText.textContent = "Unavailable";
     }
   }
 
@@ -469,6 +533,70 @@ Rules:
     els.cookieFeedback.className = "alert-ok";
     refreshCookieStatus();
     refreshModels(true);
+  });
+
+  els.epassportForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    // Phone is always sent (prefilled); secret fields are sent only
+    // when typed, so leaving them blank keeps the saved value.
+    const payload = { phone: els.epassportPhone.value.trim() };
+    if (els.epassportRefreshToken.value.trim()) {
+      payload.refresh_token = els.epassportRefreshToken.value.trim();
+    }
+    if (els.epassportCheckKey.value.trim()) {
+      payload.check_key = els.epassportCheckKey.value.trim();
+    }
+    const res = await fetch("/api/admin/epassport", {
+      method: "POST",
+      headers: adminHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.epassportFeedback.textContent =
+        body.error || body.detail || "Failed to save e-Passport config.";
+      els.epassportFeedback.className = "alert-error";
+      return;
+    }
+    els.epassportRefreshToken.value = "";
+    els.epassportCheckKey.value = "";
+    renderEpassportStatus(body);
+    els.epassportFeedback.textContent = "Saved e-Passport config.";
+    els.epassportFeedback.className = "alert-ok";
+  });
+
+  els.epassportResetBtn.addEventListener("click", async () => {
+    if (!window.confirm("Reset e-Passport config and token state? The refresh token, phone and check key saved in the panel will be cleared.")) {
+      return;
+    }
+    const res = await fetch("/api/admin/epassport/reset", {
+      method: "POST",
+      headers: adminHeaders(),
+    });
+    if (res.status === 401) {
+      state.adminToken = null;
+      state.authenticated = false;
+      renderView();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      els.epassportFeedback.textContent =
+        body.error || body.detail || "Failed to reset e-Passport config.";
+      els.epassportFeedback.className = "alert-error";
+      return;
+    }
+    els.epassportRefreshToken.value = "";
+    els.epassportCheckKey.value = "";
+    renderEpassportStatus(body);
+    els.epassportFeedback.textContent = "Cleared e-Passport config and token state.";
+    els.epassportFeedback.className = "alert-ok";
   });
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {

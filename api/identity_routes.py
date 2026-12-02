@@ -12,14 +12,17 @@ identity_check._ocr_captcha), and a refused reservation only skips
 the OCR guess (the captcha image is still returned, so the user can
 type it by hand). The ninth route, POST /api/nid/epassport (see
 epassport_nid.py), checks an NID through the e-Passport portal using a
-server-side token session; it is optionally gated by the
-x-epassport-key header when EPASSPORT_CHECK_KEY is set. The endpoints
-never log NIDs, BRNs or DOBs.
+server-side token session; it is optionally gated by the effective
+check key (admin panel, else EPASSPORT_CHECK_KEY) via the
+x-epassport-key header. The three /api/admin/epassport routes manage
+that panel configuration behind require_admin_auth and never return
+secret values. The endpoints never log NIDs, BRNs or DOBs.
 """
 
+import asyncio
 from typing import Any
 
-from fastapi import Request
+from fastapi import Depends, Request
 from fastapi.responses import JSONResponse
 
 try:
@@ -27,6 +30,11 @@ try:
 except ImportError:  # type: ignore[no-redef]
     import epassport_nid  # type: ignore[no-redef]
     import identity_check  # type: ignore[no-redef]
+
+try:
+    from api.auth import require_admin_auth
+except ImportError:  # type: ignore[no-redef]
+    from auth import require_admin_auth  # type: ignore[no-redef]
 
 
 async def _read_json_body(request: Request):
@@ -46,7 +54,7 @@ def _bad_json():
 
 
 def register_identity_routes(app) -> None:
-    """Attach the nine identity-check routes to the FastAPI app."""
+    """Attach the identity-check and e-Passport admin routes to the app."""
 
     @app.get("/api/nid/health")
     async def nid_health():
@@ -106,4 +114,26 @@ def register_identity_routes(app) -> None:
         status, payload = await epassport_nid.epassport_check(
             body, request.headers.get("x-epassport-key")
         )
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.get("/api/admin/epassport")
+    async def admin_epassport_status(_: None = Depends(require_admin_auth)):
+        return await asyncio.to_thread(epassport_nid.admin_status)
+
+    @app.post("/api/admin/epassport")
+    async def admin_epassport_save(
+        request: Request,
+        _: None = Depends(require_admin_auth),
+    ):
+        body = await _read_json_body(request)
+        if body is None:
+            return _bad_json()
+        status, payload = await asyncio.to_thread(
+            epassport_nid.admin_save, body
+        )
+        return JSONResponse(status_code=status, content=payload)
+
+    @app.post("/api/admin/epassport/reset")
+    async def admin_epassport_reset(_: None = Depends(require_admin_auth)):
+        status, payload = await asyncio.to_thread(epassport_nid.admin_reset)
         return JSONResponse(status_code=status, content=payload)
